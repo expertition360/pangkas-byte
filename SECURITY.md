@@ -1,0 +1,29 @@
+# Security Policy
+
+Pangkas Byte is a local desktop utility that inspects and deletes files on your
+computer. Safety bugs in path classification, protected-zone enforcement,
+symlink handling, or deletion authority are treated as security issues.
+
+## Safety Boundaries
+
+- Scans and cleanup actions run locally on your machine. No file paths or file
+  contents are uploaded.
+- Deletions go to the operating system Trash first by default and write a local
+  manifest for one-click restore until Trash is emptied.
+- Items marked **Review first** cannot be permanently deleted.
+- Protected operating system directories, personal content roots, application
+  profile roots, cloud-sync roots, and paths containing `..` traversal segments
+  are vetoed on both the TypeScript and Rust classification paths.
+
+## Reporting a Vulnerability
+
+Please report security vulnerabilities or dangerous false-safe classification
+rules privately rather than opening a public issue:
+
+1. Use GitHub's **Report a vulnerability** button on the repository's **Security**
+   tab (GitHub Private Vulnerability Reporting).
+2. Include the operating system, Pangkas Byte version, the affected path shape
+   (with personal names redacted), and the item receipt details if applicable.
+
+Do not include personal credentials, private keys, or sensitive filenames in
+reports.

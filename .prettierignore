@@ -1,0 +1,8 @@
+.output/
+node_modules/
+docs/dist/
+docs/.astro/
+src/routeTree.gen.ts
+src-tauri/target/
+test-results/
+playwright-report/

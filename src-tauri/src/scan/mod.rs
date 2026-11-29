@@ -1,0 +1,3146 @@
+//! Pangkas Byte scan engine: directory walker + fold engine.
+//!
+//! Public API: [`ScanOptions`], [`run_scan`], and [`run_scan_to_store`]. The
+//! walker produces measurements per SPEC.md §4; the fold layer keeps
+//! directories as rollups and crosses only Notable files. The memory sink
+//! serves legacy callers while the SQLite sink retains bounded native results
+//! for the Tauri command layer.
+
+pub mod authority;
+pub mod classifier;
+pub mod fold;
+pub mod model;
+pub mod mounts;
+pub mod results;
+pub mod store;
+pub mod walker;
+
+use authority::{
+    canonicalize_existing_path, AuthorizedItem, ItemKind, MetadataIdentity, MetadataKind,
+    ObjectIdentity,
+};
+use classifier::Classifier;
+use model::{DirNode, Gap, GapStatus, ScanResult};
+use mounts::MountContext;
+use std::collections::VecDeque;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+use store::{ScanCompletion, ScanStore, ScanSummary, StoreQuota, StoredEntry};
+
+/// Cap on individually retained gap entries. Beyond this, gaps still count
+/// toward totals but stop being listed, with the overflow recorded.
+pub const MAX_KEPT_GAPS: usize = 10_000;
+const PARALLEL_FRONTIER_DEPTH: usize = 3;
+
+/// Paths never scanned by policy. On macOS this covers autofs triggers
+/// (`/home`, `/net` — their read_dir blocks on network timeouts), the
+/// firmlinked Data-volume twin of `/` (scanning it would duplicate every
+/// byte), and `/Volumes` aliases of other mounts. Linux relies on the
+/// fstype-based mount context instead.
+#[cfg(target_os = "macos")]
+pub const POLICY_EXCLUDED_ROOTS: &[&str] = &[
+    // Firmlink twin of / plus VM swap, Preboot, Update, Recovery volumes —
+    // excluding the family removes both the duplicate walk and the hang.
+    "/System/Volumes",
+    // Alias mount points for every mounted volume (re-entry loops).
+    "/Volumes",
+    // Device tree and autofs triggers whose reads can block on timeouts.
+    "/dev",
+    "/home",
+    "/net",
+    "/private/net",
+    "/automount",
+];
+
+#[cfg(not(target_os = "macos"))]
+pub const POLICY_EXCLUDED_ROOTS: &[&str] = &[];
+
+/// Home-relative policy roots: sync providers whose metadata reads can
+/// block on the network. Items here are deletion-vetoed anyway.
+#[cfg(target_os = "macos")]
+pub const POLICY_EXCLUDED_HOME_RELATIVE: &[&str] =
+    &["Library/CloudStorage", "Library/Mobile Documents"];
+
+#[cfg(not(target_os = "macos"))]
+pub const POLICY_EXCLUDED_HOME_RELATIVE: &[&str] = &[];
+
+/// True when `path` sits under a policy-excluded root. An explicit target
+/// inside an excluded root owns that subtree, so its descendants remain
+/// scannable.
+fn is_policy_excluded_with_roots(
+    path: &Path,
+    target: &Path,
+    home_path: &str,
+    excluded_roots: &[&str],
+    excluded_home_relative: &[&str],
+) -> bool {
+    if path == target {
+        return false;
+    }
+    if excluded_roots
+        .iter()
+        .map(Path::new)
+        .any(|root| fold::path_starts_with(path, root) && !fold::path_starts_with(target, root))
+    {
+        return true;
+    }
+    let home = Path::new(home_path);
+    if home.as_os_str().is_empty() {
+        return false;
+    }
+    excluded_home_relative.iter().any(|rel| {
+        let excluded = home.join(rel);
+        fold::path_starts_with(path, &excluded) && !fold::path_starts_with(target, &excluded)
+    })
+}
+
+fn is_policy_excluded(path: &Path, target: &Path, home_path: &str) -> bool {
+    is_policy_excluded_with_roots(
+        path,
+        target,
+        home_path,
+        POLICY_EXCLUDED_ROOTS,
+        POLICY_EXCLUDED_HOME_RELATIVE,
+    )
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_target_inside_excluded_root_owns_its_descendants() {
+        let roots = ["/Volumes"];
+        let selected = Path::new("/Volumes/External");
+
+        assert!(!is_policy_excluded_with_roots(
+            Path::new("/Volumes/External/child"),
+            selected,
+            "",
+            &roots,
+            &[],
+        ));
+        assert!(is_policy_excluded_with_roots(
+            Path::new("/Volumes/External/child"),
+            Path::new("/"),
+            "",
+            &roots,
+            &[],
+        ));
+    }
+}
+
+/// Inputs for one scan run.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct ScanOptions {
+    /// Absolute path to an existing directory.
+    pub target: PathBuf,
+    /// Staleness threshold in seconds. Files at or beyond it are notable.
+    pub stale_secs: u64,
+    /// Large-file line in bytes. Files at or beyond it are notable.
+    pub large_bytes: u64,
+    /// Category-derived notability prefixes computed by the TS rule engine.
+    /// Any file under one of these crosses even when small and fresh.
+    pub preserve_prefixes: Vec<PathBuf>,
+    /// Wall-clock reference for staleness math. Injected for testability;
+    /// production callers pass the current time.
+    pub now_epoch_secs: i64,
+    /// User home directory. Enables home-relative policy exclusions
+    /// (cloud-sync folders whose metadata reads can block on the network).
+    #[serde(default)]
+    pub home_path: String,
+    /// Optional injected limit: stop the walk after this many entries and
+    /// return partial results marked cancelled. Production uses 0 (unlimited);
+    /// tests can set a limit to exercise bounded-walk behavior.
+    #[serde(default)]
+    pub max_entries: u64,
+}
+
+#[derive(Debug)]
+pub enum ScanError {
+    /// Target does not exist or is not a directory.
+    InvalidTarget { path: PathBuf },
+    /// Target exists but cannot be listed (rule 12: report, never zero).
+    TargetUnreadable { path: PathBuf, status: GapStatus },
+    /// A disk-backed scan could not persist or finalize its source of truth.
+    Store {
+        path: PathBuf,
+        operation: &'static str,
+        message: String,
+    },
+}
+
+impl fmt::Display for ScanError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidTarget { path } => write!(formatter, "invalid scan target: {path:?}"),
+            Self::TargetUnreadable { path, status } => {
+                write!(
+                    formatter,
+                    "scan target cannot be read ({status:?}): {path:?}"
+                )
+            }
+            Self::Store {
+                path,
+                operation,
+                message,
+            } => write!(
+                formatter,
+                "scan store {operation} failed at {path:?}: {message}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ScanError {}
+
+/// Coalesced progress snapshot handed to the caller's callback.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Progress {
+    pub entries_seen: u64,
+    pub bytes_seen: u64,
+    pub current_dir: PathBuf,
+    pub phase: &'static str,
+}
+
+/// One in-progress directory on the explicit DFS stack. Holding the
+/// `ReadDir` iterator here lets child frames interleave: pushing a child on
+/// top pauses the parent exactly where it was, so deep nesting costs heap,
+/// not call stack.
+struct Frame {
+    node: DirNode,
+    iterator: walker::DirectoryReader,
+    /// Metadata captured when this directory entry was discovered. The root
+    /// also keeps its identity so the store can retain a complete root row.
+    identity: Option<MetadataIdentity>,
+    discovery_sequence: u64,
+    authorization_complete: bool,
+}
+
+/// Mutable state shared across the whole walk.
+struct Engine<'a, S: ScanSink> {
+    opts: ScanOptions,
+    policy_target: PathBuf,
+    cancel: &'a AtomicBool,
+    entry_budget: Option<Arc<std::sync::atomic::AtomicU64>>,
+    mount_ctx: MountContext,
+    progress_cb: &'a mut dyn FnMut(&Progress),
+    entries_seen: u64,
+    bytes_seen: u64,
+    gaps: Vec<Gap>,
+    gap_overflow: u64,
+    policy_skips: u64,
+    last_progress_emit: Option<Instant>,
+    sequence: u64,
+    sink: S,
+}
+
+trait ScanSink {
+    /// Stored scans aggregate child rollups without retaining child nodes.
+    fn retains_children(&self) -> bool;
+
+    fn configure(&mut self, _opts: &ScanOptions) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn register_hardlink(&mut self, info: &walker::FileInfo) -> Result<bool, String>;
+
+    fn record_gap(&mut self, sequence: u64, path: &Path, status: GapStatus) -> Result<(), String>;
+
+    // These explicit fields form the persistence boundary for one observed
+    // file. Grouping them would hide which scan facts reach each sink.
+    #[allow(clippy::too_many_arguments)]
+    fn record_file(
+        &mut self,
+        parent_path: &Path,
+        sequence: u64,
+        info: &walker::FileInfo,
+        duplicate_link: bool,
+        counts_toward_unique: bool,
+        visible: bool,
+        estimated: bool,
+    ) -> Result<(), String>;
+
+    // Keep final directory rollups explicit for the same sink contract.
+    #[allow(clippy::too_many_arguments)]
+    fn record_directory(
+        &mut self,
+        path: &Path,
+        parent_path: Option<&Path>,
+        sequence: u64,
+        node: &DirNode,
+        identity: &MetadataIdentity,
+        directory_complete: bool,
+        is_root: bool,
+    ) -> Result<(), String>;
+
+    /// Persist an unfinished directory without changing the legacy memory
+    /// sink's authorization list during cancellation unwind.
+    fn record_partial_directory(
+        &mut self,
+        _path: &Path,
+        _parent_path: Option<&Path>,
+        _sequence: u64,
+        _node: &DirNode,
+        _identity: &MetadataIdentity,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn finish(
+        &mut self,
+        completion: ScanCompletion,
+        summary: &mut ScanSummary,
+        started: Instant,
+    ) -> Result<(), String>;
+
+    fn take_authorization_items(&mut self) -> Vec<AuthorizedItem>;
+
+    fn store_path(&self) -> Option<&Path> {
+        None
+    }
+}
+
+#[derive(Default)]
+struct MemorySink {
+    authorization_items: Vec<AuthorizedItem>,
+    ledger: walker::HardlinkLedger,
+}
+
+impl ScanSink for MemorySink {
+    fn retains_children(&self) -> bool {
+        true
+    }
+
+    fn register_hardlink(&mut self, info: &walker::FileInfo) -> Result<bool, String> {
+        Ok(self.ledger.register(info))
+    }
+
+    fn record_gap(
+        &mut self,
+        _sequence: u64,
+        _path: &Path,
+        _status: GapStatus,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn record_file(
+        &mut self,
+        _parent_path: &Path,
+        _sequence: u64,
+        info: &walker::FileInfo,
+        _duplicate_link: bool,
+        _counts_toward_unique: bool,
+        _visible: bool,
+        _estimated: bool,
+    ) -> Result<(), String> {
+        if info.metadata_identity.object.is_some() {
+            self.authorization_items.push(AuthorizedItem {
+                path: info.path.clone(),
+                kind: ItemKind::File,
+                logical_bytes: info.logical_bytes,
+                identity: info.metadata_identity.clone(),
+                directory_complete: true,
+            });
+        }
+        Ok(())
+    }
+
+    fn record_directory(
+        &mut self,
+        path: &Path,
+        _parent_path: Option<&Path>,
+        _sequence: u64,
+        node: &DirNode,
+        identity: &MetadataIdentity,
+        directory_complete: bool,
+        is_root: bool,
+    ) -> Result<(), String> {
+        if !is_root && identity.object.is_some() {
+            self.authorization_items.push(AuthorizedItem {
+                path: path.to_path_buf(),
+                kind: ItemKind::Dir,
+                logical_bytes: node.logical_bytes,
+                identity: identity.clone(),
+                directory_complete,
+            });
+        }
+        Ok(())
+    }
+
+    fn finish(
+        &mut self,
+        _completion: ScanCompletion,
+        summary: &mut ScanSummary,
+        started: Instant,
+    ) -> Result<(), String> {
+        summary.duration_ms = started.elapsed().as_millis() as u64;
+        Ok(())
+    }
+
+    fn take_authorization_items(&mut self) -> Vec<AuthorizedItem> {
+        std::mem::take(&mut self.authorization_items)
+    }
+}
+
+struct StoreSink {
+    store: ScanStore,
+    classifier: Option<Arc<Classifier>>,
+    platform: Option<&'static str>,
+}
+
+impl StoreSink {
+    fn new(store: ScanStore) -> Self {
+        Self {
+            store,
+            classifier: None,
+            platform: None,
+        }
+    }
+}
+
+impl ScanSink for StoreSink {
+    fn retains_children(&self) -> bool {
+        false
+    }
+
+    fn configure(&mut self, opts: &ScanOptions) -> Result<(), String> {
+        let platform = compile_target_platform();
+        self.platform = Some(platform);
+        self.store.set_scan_context(
+            &opts.target.to_string_lossy(),
+            &opts.home_path,
+            platform,
+            opts.now_epoch_secs,
+            opts.stale_secs,
+            opts.large_bytes,
+        )?;
+        self.classifier = Some(Arc::new(Classifier::new(
+            &opts.home_path,
+            platform,
+            opts.now_epoch_secs.max(0) as u64,
+            opts.stale_secs,
+            opts.large_bytes,
+        )));
+        Ok(())
+    }
+
+    fn register_hardlink(&mut self, info: &walker::FileInfo) -> Result<bool, String> {
+        self.store.register_hardlink(
+            self.platform.ok_or_else(|| {
+                "store sink is configured before hardlink registration".to_owned()
+            })?,
+            info.hardlink_count,
+            info.object_identity,
+        )
+    }
+
+    fn record_gap(&mut self, sequence: u64, path: &Path, status: GapStatus) -> Result<(), String> {
+        self.store
+            .insert_gap(sequence, &path.to_string_lossy(), gap_status_code(status))
+    }
+
+    fn record_file(
+        &mut self,
+        parent_path: &Path,
+        sequence: u64,
+        info: &walker::FileInfo,
+        duplicate_link: bool,
+        counts_toward_unique: bool,
+        visible: bool,
+        estimated: bool,
+    ) -> Result<(), String> {
+        let classifier = self
+            .classifier
+            .as_ref()
+            .expect("store sink is configured before entries are recorded");
+        with_prepared_file_entry(
+            classifier,
+            parent_path,
+            sequence,
+            info,
+            duplicate_link,
+            counts_toward_unique,
+            visible,
+            estimated,
+            |entry| self.store.insert_entry(entry),
+        )
+    }
+
+    fn record_directory(
+        &mut self,
+        path: &Path,
+        parent_path: Option<&Path>,
+        sequence: u64,
+        node: &DirNode,
+        identity: &MetadataIdentity,
+        directory_complete: bool,
+        is_root: bool,
+    ) -> Result<(), String> {
+        let classifier = self
+            .classifier
+            .as_ref()
+            .expect("store sink is configured before directories are recorded");
+        with_prepared_directory_entry(
+            classifier,
+            path,
+            parent_path,
+            sequence,
+            node,
+            identity,
+            directory_complete,
+            is_root,
+            |entry| self.store.insert_entry(entry),
+        )
+    }
+
+    fn record_partial_directory(
+        &mut self,
+        path: &Path,
+        parent_path: Option<&Path>,
+        sequence: u64,
+        node: &DirNode,
+        identity: &MetadataIdentity,
+    ) -> Result<(), String> {
+        self.record_directory(path, parent_path, sequence, node, identity, false, false)
+    }
+
+    fn finish(
+        &mut self,
+        completion: ScanCompletion,
+        summary: &mut ScanSummary,
+        started: Instant,
+    ) -> Result<(), String> {
+        self.store.finalize(completion, summary, started)
+    }
+
+    fn take_authorization_items(&mut self) -> Vec<AuthorizedItem> {
+        // Stored authority is queried from SQLite later. Never materialize it
+        // as a scan-sized Vec here.
+        Vec::new()
+    }
+
+    fn store_path(&self) -> Option<&Path> {
+        Some(self.store.path())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn with_prepared_file_entry(
+    classifier: &Classifier,
+    parent_path: &Path,
+    sequence: u64,
+    info: &walker::FileInfo,
+    duplicate_link: bool,
+    counts_toward_unique: bool,
+    visible: bool,
+    estimated: bool,
+    action: impl FnOnce(&StoredEntry<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    let classification = visible.then(|| {
+        classifier.classify_index(
+            &info.path.to_string_lossy(),
+            info.logical_bytes,
+            Some(info.modified_epoch),
+            false,
+        )
+    });
+    let identity = identity_columns(&info.metadata_identity);
+    let object_file_id = identity.object_file_id.as_deref();
+    let path = info.path.to_string_lossy();
+    let parent = parent_path.to_string_lossy();
+    let entry = StoredEntry {
+        path: path.as_ref(),
+        parent_path: Some(parent.as_ref()),
+        sequence,
+        kind: 1,
+        visible,
+        deletion_authorized: info.metadata_identity.object.is_some(),
+        logical_bytes: info.logical_bytes,
+        cleanup_bytes: if counts_toward_unique {
+            info.logical_bytes
+        } else {
+            0
+        },
+        allocated_bytes: info.allocated_bytes,
+        modified_epoch: Some(info.modified_epoch),
+        is_symlink: info.is_symlink,
+        duplicate_link,
+        counts_toward_unique,
+        directory_complete: true,
+        estimated,
+        notable_files: 0,
+        directories: 0,
+        folded_files: 0,
+        folded_bytes: 0,
+        age0_files: 0,
+        age0_bytes: 0,
+        age1_files: 0,
+        age1_bytes: 0,
+        unknown_gaps: 0,
+        metadata_kind: identity.metadata_kind,
+        metadata_bytes: identity.metadata_bytes,
+        modified_secs: identity.modified_secs,
+        modified_nanos: identity.modified_nanos,
+        changed_secs: identity.changed_secs,
+        changed_nanos: identity.changed_nanos,
+        object_device: identity.object_device,
+        object_inode: identity.object_inode,
+        object_file_id,
+        verdict: i64::from(
+            classification.is_some_and(|classification| classification.verdict_safe),
+        ),
+        large: classification.is_some_and(|classification| classification.large),
+        stale: classification.is_some_and(|classification| classification.stale),
+    };
+    action(&entry)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn with_prepared_directory_entry(
+    classifier: &Classifier,
+    path: &Path,
+    parent_path: Option<&Path>,
+    sequence: u64,
+    node: &DirNode,
+    identity: &MetadataIdentity,
+    directory_complete: bool,
+    is_root: bool,
+    action: impl FnOnce(&StoredEntry<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    let classification =
+        classifier.classify_index(&path.to_string_lossy(), node.logical_bytes, None, true);
+    let identity_columns = identity_columns(identity);
+    let object_file_id = identity_columns.object_file_id.as_deref();
+    let path_text = path.to_string_lossy();
+    let parent_text = parent_path.map(|path| path.to_string_lossy());
+    let entry = StoredEntry {
+        path: path_text.as_ref(),
+        parent_path: parent_text.as_ref().map(|text| text.as_ref()),
+        sequence,
+        kind: 0,
+        visible: !is_root,
+        deletion_authorized: !is_root && directory_complete,
+        logical_bytes: node.logical_bytes,
+        cleanup_bytes: node.logical_bytes,
+        allocated_bytes: node.allocated_known.then_some(node.allocated_bytes),
+        modified_epoch: None,
+        is_symlink: false,
+        duplicate_link: false,
+        counts_toward_unique: true,
+        directory_complete,
+        estimated: node.estimated,
+        notable_files: node.notable_files,
+        directories: node.directories,
+        folded_files: node.folded_files,
+        folded_bytes: node.folded_bytes,
+        age0_files: node.age_bands[0].files,
+        age0_bytes: node.age_bands[0].bytes,
+        age1_files: node.age_bands[1].files,
+        age1_bytes: node.age_bands[1].bytes,
+        unknown_gaps: node.unknown_gaps,
+        metadata_kind: identity_columns.metadata_kind,
+        metadata_bytes: identity_columns.metadata_bytes,
+        modified_secs: identity_columns.modified_secs,
+        modified_nanos: identity_columns.modified_nanos,
+        changed_secs: identity_columns.changed_secs,
+        changed_nanos: identity_columns.changed_nanos,
+        object_device: identity_columns.object_device,
+        object_inode: identity_columns.object_inode,
+        object_file_id,
+        verdict: i64::from(classification.verdict_safe),
+        large: classification.large,
+        stale: classification.stale,
+    };
+    action(&entry)
+}
+
+#[derive(Clone)]
+struct SharedStoreSink {
+    inner: Arc<Mutex<StoreSink>>,
+    classifier: Arc<Classifier>,
+    path: PathBuf,
+    kept_gaps: Arc<AtomicUsize>,
+}
+
+impl SharedStoreSink {
+    fn new(sink: StoreSink) -> Self {
+        let classifier = sink
+            .classifier
+            .as_ref()
+            .expect("store sink is configured before it is shared")
+            .clone();
+        let path = sink.store.path().to_path_buf();
+        Self {
+            inner: Arc::new(Mutex::new(sink)),
+            classifier,
+            path,
+            kept_gaps: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn with_sink<T>(
+        &self,
+        action: impl FnOnce(&mut StoreSink) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut sink = self
+            .inner
+            .lock()
+            .map_err(|_| "scan store writer is poisoned".to_owned())?;
+        action(&mut sink)
+    }
+
+    fn into_sink(self) -> Result<StoreSink, String> {
+        Arc::try_unwrap(self.inner)
+            .map_err(|_| "scan store still has active workers".to_owned())?
+            .into_inner()
+            .map_err(|_| "scan store writer is poisoned".to_owned())
+    }
+
+    fn insert_prepared(&self, entry: &StoredEntry<'_>) -> Result<(), String> {
+        self.with_sink(|sink| sink.store.insert_entry(entry))
+    }
+}
+
+impl ScanSink for SharedStoreSink {
+    fn retains_children(&self) -> bool {
+        false
+    }
+
+    fn register_hardlink(&mut self, info: &walker::FileInfo) -> Result<bool, String> {
+        if info.hardlink_count.is_some_and(|count| count <= 1) {
+            return Ok(true);
+        }
+        self.with_sink(|sink| sink.register_hardlink(info))
+    }
+
+    fn record_gap(&mut self, sequence: u64, path: &Path, status: GapStatus) -> Result<(), String> {
+        if self.kept_gaps.fetch_add(1, Ordering::Relaxed) >= MAX_KEPT_GAPS {
+            return Ok(());
+        }
+        self.with_sink(|sink| sink.record_gap(sequence, path, status))
+    }
+
+    fn record_file(
+        &mut self,
+        parent_path: &Path,
+        sequence: u64,
+        info: &walker::FileInfo,
+        duplicate_link: bool,
+        counts_toward_unique: bool,
+        visible: bool,
+        estimated: bool,
+    ) -> Result<(), String> {
+        with_prepared_file_entry(
+            &self.classifier,
+            parent_path,
+            sequence,
+            info,
+            duplicate_link,
+            counts_toward_unique,
+            visible,
+            estimated,
+            |entry| self.insert_prepared(entry),
+        )
+    }
+
+    fn record_directory(
+        &mut self,
+        path: &Path,
+        parent_path: Option<&Path>,
+        sequence: u64,
+        node: &DirNode,
+        identity: &MetadataIdentity,
+        directory_complete: bool,
+        is_root: bool,
+    ) -> Result<(), String> {
+        with_prepared_directory_entry(
+            &self.classifier,
+            path,
+            parent_path,
+            sequence,
+            node,
+            identity,
+            directory_complete,
+            is_root,
+            |entry| self.insert_prepared(entry),
+        )
+    }
+
+    fn record_partial_directory(
+        &mut self,
+        path: &Path,
+        parent_path: Option<&Path>,
+        sequence: u64,
+        node: &DirNode,
+        identity: &MetadataIdentity,
+    ) -> Result<(), String> {
+        with_prepared_directory_entry(
+            &self.classifier,
+            path,
+            parent_path,
+            sequence,
+            node,
+            identity,
+            false,
+            false,
+            |entry| self.insert_prepared(entry),
+        )
+    }
+
+    fn finish(
+        &mut self,
+        _completion: ScanCompletion,
+        summary: &mut ScanSummary,
+        started: Instant,
+    ) -> Result<(), String> {
+        summary.duration_ms = started.elapsed().as_millis() as u64;
+        Ok(())
+    }
+
+    fn take_authorization_items(&mut self) -> Vec<AuthorizedItem> {
+        Vec::new()
+    }
+
+    fn store_path(&self) -> Option<&Path> {
+        Some(&self.path)
+    }
+}
+
+#[derive(Debug)]
+struct IdentityColumns {
+    metadata_kind: i64,
+    metadata_bytes: u64,
+    modified_secs: i64,
+    modified_nanos: i64,
+    changed_secs: i64,
+    changed_nanos: i64,
+    object_device: Option<u64>,
+    object_inode: Option<u64>,
+    object_file_id: Option<Vec<u8>>,
+}
+
+fn identity_columns(identity: &MetadataIdentity) -> IdentityColumns {
+    let (object_device, object_inode, object_file_id) = object_identity_columns(identity);
+    IdentityColumns {
+        metadata_kind: metadata_kind_code(identity.kind),
+        metadata_bytes: identity.metadata_bytes,
+        modified_secs: identity.modified.0,
+        modified_nanos: identity.modified.1,
+        changed_secs: identity.changed_or_created.0,
+        changed_nanos: identity.changed_or_created.1,
+        object_device,
+        object_inode,
+        object_file_id,
+    }
+}
+
+fn metadata_kind_code(kind: MetadataKind) -> i64 {
+    match kind {
+        MetadataKind::File => 0,
+        MetadataKind::Dir => 1,
+        MetadataKind::Symlink => 2,
+        MetadataKind::Other => 3,
+    }
+}
+
+#[cfg(unix)]
+fn object_identity_columns(
+    identity: &MetadataIdentity,
+) -> (Option<u64>, Option<u64>, Option<Vec<u8>>) {
+    match identity.object.as_ref() {
+        Some(ObjectIdentity::Unix { device, inode }) => (Some(*device), Some(*inode), None),
+        None => (None, None, None),
+    }
+}
+
+#[cfg(windows)]
+fn object_identity_columns(
+    identity: &MetadataIdentity,
+) -> (Option<u64>, Option<u64>, Option<Vec<u8>>) {
+    match identity.object.as_ref() {
+        Some(ObjectIdentity::Windows {
+            volume_serial,
+            file_id,
+        }) => (Some(*volume_serial), None, Some(file_id.to_vec())),
+        None => (None, None, None),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn object_identity_columns(
+    _identity: &MetadataIdentity,
+) -> (Option<u64>, Option<u64>, Option<Vec<u8>>) {
+    (None, None, None)
+}
+
+fn gap_status_code(status: GapStatus) -> i64 {
+    match status {
+        GapStatus::PermissionDenied => 0,
+        GapStatus::ReadError => 1,
+        GapStatus::ExcludedMount => 2,
+    }
+}
+
+#[cfg(all(test, unix))]
+fn verdict_code(verdict: &str) -> i64 {
+    if verdict == "safe" {
+        1
+    } else {
+        0
+    }
+}
+
+fn compile_target_platform() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "darwin"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "win32"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "linux"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        std::env::consts::OS
+    }
+}
+
+fn claim_entry_budget(budget: &AtomicU64) -> bool {
+    let mut remaining = budget.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = remaining.checked_sub(1) else {
+            return false;
+        };
+        match budget.compare_exchange_weak(remaining, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(observed) => remaining = observed,
+        }
+    }
+}
+
+impl<'a, S: ScanSink> Engine<'a, S> {
+    fn next_sequence(&mut self) -> u64 {
+        self.sequence += 1;
+        self.sequence
+    }
+
+    fn record_gap(&mut self, path: PathBuf, status: GapStatus) -> Result<(), ScanError> {
+        let sequence = self.next_sequence();
+        self.record_gap_at(sequence, path, status)
+    }
+
+    fn record_gap_at(
+        &mut self,
+        sequence: u64,
+        path: PathBuf,
+        status: GapStatus,
+    ) -> Result<(), ScanError> {
+        if self.gaps.len() < MAX_KEPT_GAPS {
+            self.gaps.push(Gap {
+                path: path.clone(),
+                status,
+            });
+            self.sink
+                .record_gap(sequence, &path, status)
+                .map_err(|message| self.store_error("record gap", message))?;
+        } else {
+            self.gap_overflow += 1;
+        }
+        Ok(())
+    }
+
+    fn record_policy_skip_at(&mut self, sequence: u64, path: PathBuf) -> Result<(), ScanError> {
+        self.policy_skips += 1;
+        self.record_gap_at(sequence, path, GapStatus::ExcludedMount)
+    }
+
+    fn store_error(&self, operation: &'static str, message: String) -> ScanError {
+        ScanError::Store {
+            path: self
+                .sink
+                .store_path()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.opts.target.clone()),
+            operation,
+            message,
+        }
+    }
+
+    fn summary(&self, duration_ms: u64, root: Option<&DirNode>) -> ScanSummary {
+        let mut summary = ScanSummary {
+            entries_seen: self.entries_seen,
+            policy_skips: self.policy_skips,
+            duration_ms,
+            gap_count: self.gaps.len() as u64,
+            gap_overflow: self.gap_overflow,
+            ..ScanSummary::default()
+        };
+        if let Some(root) = root {
+            summary.root_logical_bytes = root.logical_bytes;
+            summary.root_allocated_bytes = root.allocated_bytes;
+            summary.root_allocated_known = root.allocated_known;
+            summary.root_notable_files = root.notable_files;
+            summary.root_directories = root.directories;
+            summary.root_folded_files = root.folded_files;
+            summary.root_folded_bytes = root.folded_bytes;
+            summary.root_age0_files = root.age_bands[0].files;
+            summary.root_age0_bytes = root.age_bands[0].bytes;
+            summary.root_age1_files = root.age_bands[1].files;
+            summary.root_age1_bytes = root.age_bands[1].bytes;
+            summary.root_unknown_gaps = root.unknown_gaps;
+            summary.root_estimated = root.estimated;
+        }
+        summary
+    }
+
+    fn tick(&mut self, current: &Path) {
+        let now = Instant::now();
+        let time_due = self
+            .last_progress_emit
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(250));
+        if time_due || self.entries_seen.is_multiple_of(5_000) {
+            self.last_progress_emit = Some(now);
+            let snapshot = Progress {
+                entries_seen: self.entries_seen,
+                bytes_seen: self.bytes_seen,
+                current_dir: current.to_path_buf(),
+                phase: "walking",
+            };
+            (self.progress_cb)(&snapshot);
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// Observation pass: advance the top frame's iterator by one entry and
+    /// decide what happens next. This method holds the only stack borrow, so
+    /// every mutation for the resulting step happens cleanly afterwards in
+    /// the traversal match.
+    fn observe(&mut self, stack: &mut [Frame]) -> Result<Step, ScanError> {
+        let Some(frame) = stack.last_mut() else {
+            return Ok(Step::Done);
+        };
+        if self.cancelled() {
+            return Ok(Step::Cancelled);
+        }
+        let Some(observation) = frame.iterator.next() else {
+            return Ok(Step::Finalize);
+        };
+        if let Some(budget) = &self.entry_budget {
+            if !claim_entry_budget(budget) {
+                return Ok(Step::Cancelled);
+            }
+        }
+        self.entries_seen += 1;
+        let sequence = self.next_sequence();
+        let path = observation.path;
+        if is_policy_excluded(&path, &self.policy_target, &self.opts.home_path) {
+            self.record_policy_skip_at(sequence, path.clone())?;
+            frame.node.note_gap();
+            frame.authorization_complete = false;
+            self.tick(&path);
+            return Ok(Step::Continue);
+        }
+        if self.mount_ctx.is_excluded(&path) {
+            self.record_gap_at(sequence, path.clone(), GapStatus::ExcludedMount)?;
+            frame.node.note_gap();
+            frame.authorization_complete = false;
+            self.tick(&path);
+            return Ok(Step::Continue);
+        }
+        match observation.info {
+            Err(error) => {
+                self.record_gap_at(sequence, path.clone(), walker::gap_status_for(&error))?;
+                frame.node.note_gap();
+                frame.authorization_complete = false;
+                self.tick(&path);
+                Ok(Step::Continue)
+            }
+            Ok(info) => {
+                if info.is_dir {
+                    Ok(Step::Descend { info, sequence })
+                } else {
+                    Ok(Step::Measure { info, sequence })
+                }
+            }
+        }
+    }
+}
+
+/// What the observation pass decided for the top-of-stack frame's next entry.
+enum Step {
+    /// Top frame exhausted: finalize it into its parent.
+    Finalize,
+    /// Iterator returned nothing left at all (root drained).
+    Done,
+    /// User requested cancellation.
+    Cancelled,
+    /// Real directory discovered: descend into it.
+    Descend {
+        info: walker::FileInfo,
+        sequence: u64,
+    },
+    /// Non-directory measured; cross or fold it.
+    Measure {
+        info: walker::FileInfo,
+        sequence: u64,
+    },
+    /// Entry handled during observation (gap or exclusion); nothing to do.
+    Continue,
+}
+
+/// Run one scan. Cancellation is cooperative and checked between entries.
+///
+/// On cancellation the partial tree is still assembled consistently from
+/// completed subtrees and returned with `cancelled = true`.
+pub fn run_scan(
+    opts: &ScanOptions,
+    cancel: &AtomicBool,
+    progress_cb: &mut dyn FnMut(&Progress),
+) -> Result<ScanResult, ScanError> {
+    let started = Instant::now();
+    let normalized = normalize_scan_options(opts)?;
+    run_prepared_scan(
+        normalized,
+        cancel,
+        progress_cb,
+        MemorySink::default(),
+        started,
+    )
+}
+
+/// Run the same DFS scan with a bounded, disk-backed result sink.
+///
+/// The returned summary intentionally has no child tree or in-memory
+/// authorization list. Those facts remain queryable in `store_path`.
+pub fn run_scan_to_store(
+    opts: &ScanOptions,
+    cancel: &AtomicBool,
+    progress_cb: &mut dyn FnMut(&Progress),
+    store_path: impl AsRef<Path>,
+    quota: StoreQuota,
+) -> Result<ScanResult, ScanError> {
+    let started = Instant::now();
+    let normalized = normalize_scan_options(opts)?;
+    let store_path = store_path.as_ref().to_path_buf();
+    let store =
+        ScanStore::create(store_path.clone(), quota).map_err(|message| ScanError::Store {
+            path: store_path.clone(),
+            operation: "create",
+            message,
+        })?;
+    let mut store_sink = StoreSink::new(store);
+    if let Err(message) = store_sink.configure(&normalized) {
+        let error = ScanError::Store {
+            path: store_path,
+            operation: "configure",
+            message,
+        };
+        let mut summary = ScanSummary::default();
+        return match store_sink.finish(ScanCompletion::Failed, &mut summary, started) {
+            Ok(()) => Err(error),
+            Err(message) => Err(ScanError::Store {
+                path: store_sink.store.path().to_path_buf(),
+                operation: "finalize failed scan",
+                message: format!("{error}; {message}"),
+            }),
+        };
+    }
+
+    let shared_sink = SharedStoreSink::new(store_sink);
+    let walk_result = run_parallel_store_walk(normalized, cancel, progress_cb, shared_sink.clone());
+    let mut store_sink = shared_sink
+        .into_sink()
+        .map_err(|message| ScanError::Store {
+            path: store_path.clone(),
+            operation: "recover writer",
+            message,
+        })?;
+
+    match walk_result {
+        Ok((mut result, mut summary)) => {
+            let completion = if result.cancelled {
+                ScanCompletion::Cancelled
+            } else {
+                ScanCompletion::Complete
+            };
+            store_sink
+                .finish(completion, &mut summary, started)
+                .map_err(|message| ScanError::Store {
+                    path: store_path,
+                    operation: "finalize",
+                    message,
+                })?;
+            result.duration_ms = summary.duration_ms;
+            Ok(result)
+        }
+        Err(error) => {
+            let mut summary = ScanSummary::default();
+            match store_sink.finish(ScanCompletion::Failed, &mut summary, started) {
+                Ok(()) => Err(error),
+                Err(message) => Err(ScanError::Store {
+                    path: store_path,
+                    operation: "finalize failed scan",
+                    message: format!("{error}; {message}"),
+                }),
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RootTask {
+    id: usize,
+    parent_id: usize,
+    parent_path: PathBuf,
+    info: walker::FileInfo,
+    discovery_sequence: u64,
+}
+
+struct WorkerReport {
+    task_id: usize,
+    parent_id: usize,
+    discovery_sequence: u64,
+    entries_seen: u64,
+    bytes_seen: u64,
+    policy_skips: u64,
+    gaps: Vec<Gap>,
+    gap_overflow: u64,
+    result: Result<(DirNode, bool, bool), ScanError>,
+}
+
+struct FrontierNode {
+    node: DirNode,
+    identity: MetadataIdentity,
+    discovery_sequence: u64,
+    enumeration_complete: bool,
+    authorization_complete: bool,
+    parent_id: Option<usize>,
+}
+
+enum WorkerEvent {
+    Progress {
+        task_id: usize,
+        progress: Progress,
+        acknowledged: mpsc::SyncSender<()>,
+    },
+    Finished(WorkerReport),
+}
+
+fn run_parallel_store_walk(
+    normalized_opts: ScanOptions,
+    cancel: &AtomicBool,
+    progress_cb: &mut dyn FnMut(&Progress),
+    sink: SharedStoreSink,
+) -> Result<(ScanResult, ScanSummary), ScanError> {
+    let entry_budget = (normalized_opts.max_entries > 0)
+        .then(|| Arc::new(AtomicU64::new(normalized_opts.max_entries)));
+    let policy_target = normalized_opts.target.clone();
+    let mut engine = Engine {
+        policy_target: policy_target.clone(),
+        cancel,
+        entry_budget: entry_budget.clone(),
+        mount_ctx: MountContext::for_current_system(),
+        progress_cb,
+        entries_seen: 0,
+        bytes_seen: 0,
+        gaps: Vec::new(),
+        gap_overflow: 0,
+        policy_skips: 0,
+        last_progress_emit: None,
+        sequence: 0,
+        sink,
+        opts: normalized_opts.clone(),
+    };
+
+    let root_info =
+        walker::read_file_info(&policy_target).map_err(|_| ScanError::InvalidTarget {
+            path: policy_target.clone(),
+        })?;
+    let mut frontier: Vec<Option<FrontierNode>> = vec![None];
+    let mut pending: VecDeque<(usize, usize, Option<usize>, u64, walker::FileInfo)> =
+        VecDeque::from([(0, 0, None, 0, root_info)]);
+    let mut tasks = Vec::new();
+    let mut cancelled = false;
+
+    while let Some((node_id, depth, parent_id, discovery_sequence, info)) = pending.pop_front() {
+        let directory_path = info.path.clone();
+        let iterator = match walker::DirectoryReader::open(&directory_path) {
+            Ok(iterator) => iterator,
+            Err(error) if parent_id.is_some() => {
+                let status = walker::gap_status_for(&error);
+                engine.record_gap_at(discovery_sequence, directory_path, status)?;
+                let parent = frontier[parent_id.expect("checked parent")]
+                    .as_mut()
+                    .expect("frontier parent is complete before its child");
+                parent.node.note_gap();
+                parent.authorization_complete = false;
+                continue;
+            }
+            Err(error) => {
+                return Err(ScanError::TargetUnreadable {
+                    path: directory_path,
+                    status: walker::gap_status_for(&error),
+                });
+            }
+        };
+        let inherited_estimate = parent_id.is_some_and(|id| {
+            frontier[id]
+                .as_ref()
+                .is_some_and(|parent| parent.node.estimated)
+        });
+        let mut frame = Frame {
+            node: DirNode {
+                estimated: engine.mount_ctx.is_estimate(&info.path) || inherited_estimate,
+                ..DirNode::empty(info.path)
+            },
+            iterator,
+            identity: Some(info.metadata_identity),
+            discovery_sequence,
+            authorization_complete: true,
+        };
+        let mut enumeration_complete = true;
+
+        loop {
+            match engine.observe(std::slice::from_mut(&mut frame))? {
+                Step::Finalize | Step::Done => break,
+                Step::Cancelled => {
+                    cancelled = true;
+                    enumeration_complete = false;
+                    break;
+                }
+                Step::Continue => {}
+                Step::Descend { info, sequence } => {
+                    let child_depth = depth + 1;
+                    if child_depth < PARALLEL_FRONTIER_DEPTH {
+                        let child_id = frontier.len();
+                        frontier.push(None);
+                        pending.push_back((child_id, child_depth, Some(node_id), sequence, info));
+                    } else {
+                        tasks.push(RootTask {
+                            id: tasks.len(),
+                            parent_id: node_id,
+                            parent_path: frame.node.path.clone(),
+                            info,
+                            discovery_sequence: sequence,
+                        });
+                    }
+                }
+                Step::Measure { info, sequence } => {
+                    measure_file(&mut engine, &mut frame, info, sequence)?;
+                }
+            }
+        }
+
+        frontier[node_id] = Some(FrontierNode {
+            node: frame.node,
+            identity: frame.identity.expect("frontier directory has identity"),
+            discovery_sequence: frame.discovery_sequence,
+            enumeration_complete,
+            authorization_complete: frame.authorization_complete,
+            parent_id,
+        });
+        if cancelled {
+            break;
+        }
+    }
+
+    if cancelled {
+        for task in &tasks {
+            if let Some(parent) = frontier[task.parent_id].as_mut() {
+                parent.authorization_complete = false;
+            }
+        }
+        for (_, _, parent_id, _, _) in &pending {
+            if let Some(parent) = parent_id.and_then(|id| frontier[id].as_mut()) {
+                parent.authorization_complete = false;
+            }
+        }
+    }
+
+    if !cancelled && !tasks.is_empty() {
+        let task_count = tasks.len();
+        let worker_count = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .min(8)
+            .min(task_count);
+        let tasks = Arc::new(tasks);
+        let next_task = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_opts = Arc::new(normalized_opts);
+        let shared_mounts = Arc::new(engine.mount_ctx.clone());
+        let (events_tx, events_rx) = mpsc::channel();
+        let mut latest_progress = vec![(0_u64, 0_u64); task_count];
+        let mut completed_tasks = vec![false; task_count];
+        let mut finished = 0_usize;
+        let mut worker_entries = 0_u64;
+        let mut worker_bytes = 0_u64;
+        let mut first_error = None;
+
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                let tasks = Arc::clone(&tasks);
+                let next_task = Arc::clone(&next_task);
+                let stop = Arc::clone(&stop);
+                let worker_opts = Arc::clone(&worker_opts);
+                let shared_mounts = Arc::clone(&shared_mounts);
+                let policy_target = policy_target.clone();
+                let entry_budget = entry_budget.clone();
+                let sink = engine.sink.clone();
+                let events_tx = events_tx.clone();
+                scope.spawn(move || loop {
+                    if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let task_id = next_task.fetch_add(1, Ordering::Relaxed);
+                    let Some(task) = tasks.get(task_id).cloned() else {
+                        break;
+                    };
+                    let mut opts = (*worker_opts).clone();
+                    opts.target = task.info.path.clone();
+                    let progress_tx = events_tx.clone();
+                    let mut report_progress = |progress: &Progress| {
+                        let (acknowledged, wait_for_acknowledgement) = mpsc::sync_channel(0);
+                        if progress_tx
+                            .send(WorkerEvent::Progress {
+                                task_id: task.id,
+                                progress: progress.clone(),
+                                acknowledged,
+                            })
+                            .is_ok()
+                        {
+                            let _ = wait_for_acknowledgement.recv();
+                        }
+                    };
+                    let mut worker = Engine {
+                        policy_target: policy_target.clone(),
+                        cancel,
+                        entry_budget: entry_budget.clone(),
+                        mount_ctx: (*shared_mounts).clone(),
+                        progress_cb: &mut report_progress,
+                        entries_seen: 0,
+                        bytes_seen: 0,
+                        gaps: Vec::new(),
+                        gap_overflow: 0,
+                        policy_skips: 0,
+                        last_progress_emit: None,
+                        sequence: (u64::try_from(task.id).unwrap_or(u64::MAX - 1) + 1) << 32,
+                        sink: sink.clone(),
+                        opts,
+                    };
+                    let result = walk_engine_from_root(
+                        &mut worker,
+                        task.info,
+                        task.discovery_sequence,
+                        Some(&task.parent_path),
+                        false,
+                    );
+                    if matches!(
+                        result,
+                        Err(ref error) if !matches!(error, ScanError::TargetUnreadable { .. })
+                    ) {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    let report = WorkerReport {
+                        task_id: task.id,
+                        parent_id: task.parent_id,
+                        discovery_sequence: task.discovery_sequence,
+                        entries_seen: worker.entries_seen,
+                        bytes_seen: worker.bytes_seen,
+                        policy_skips: worker.policy_skips,
+                        gaps: std::mem::take(&mut worker.gaps),
+                        gap_overflow: worker.gap_overflow,
+                        result,
+                    };
+                    if events_tx.send(WorkerEvent::Finished(report)).is_err() {
+                        break;
+                    }
+                });
+            }
+            drop(events_tx);
+
+            while let Ok(event) = events_rx.recv() {
+                match event {
+                    WorkerEvent::Progress {
+                        task_id,
+                        progress,
+                        acknowledged,
+                    } => {
+                        latest_progress[task_id] = (progress.entries_seen, progress.bytes_seen);
+                        let active_entries =
+                            latest_progress.iter().map(|value| value.0).sum::<u64>();
+                        let active_bytes = latest_progress.iter().map(|value| value.1).sum::<u64>();
+                        (engine.progress_cb)(&Progress {
+                            entries_seen: engine.entries_seen + active_entries,
+                            bytes_seen: engine.bytes_seen + active_bytes,
+                            current_dir: progress.current_dir,
+                            phase: "walking",
+                        });
+                        let _ = acknowledged.send(());
+                    }
+                    WorkerEvent::Finished(report) => {
+                        finished += 1;
+                        completed_tasks[report.task_id] = true;
+                        latest_progress[report.task_id] = (report.entries_seen, report.bytes_seen);
+                        worker_entries += report.entries_seen;
+                        worker_bytes += report.bytes_seen;
+                        engine.policy_skips += report.policy_skips;
+                        engine.gap_overflow += report.gap_overflow;
+                        for gap in report.gaps {
+                            if engine.gaps.len() < MAX_KEPT_GAPS {
+                                engine.gaps.push(gap);
+                            } else {
+                                engine.gap_overflow += 1;
+                            }
+                        }
+                        match report.result {
+                            Ok((child, child_cancelled, child_complete)) => {
+                                cancelled |= child_cancelled;
+                                let parent = frontier[report.parent_id]
+                                    .as_mut()
+                                    .expect("worker task has a frontier parent");
+                                parent.authorization_complete &= child_complete;
+                                parent.node.absorb_dir_rollup(&child);
+                            }
+                            Err(ScanError::TargetUnreadable { path, status }) => {
+                                if let Err(error) =
+                                    engine.record_gap_at(report.discovery_sequence, path, status)
+                                {
+                                    stop.store(true, Ordering::Relaxed);
+                                    first_error.get_or_insert(error);
+                                }
+                                let parent = frontier[report.parent_id]
+                                    .as_mut()
+                                    .expect("unreadable task has a frontier parent");
+                                parent.node.note_gap();
+                                parent.authorization_complete = false;
+                            }
+                            Err(error) => {
+                                stop.store(true, Ordering::Relaxed);
+                                first_error.get_or_insert(error);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        if finished != task_count {
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+                for (index, task) in tasks.iter().enumerate() {
+                    if !completed_tasks[index] {
+                        if let Some(parent) = frontier[task.parent_id].as_mut() {
+                            parent.authorization_complete = false;
+                        }
+                    }
+                }
+            } else {
+                return Err(ScanError::Store {
+                    path: engine.sink.path.clone(),
+                    operation: "join scan workers",
+                    message: format!("{finished} of {task_count} root tasks returned a result"),
+                });
+            }
+        }
+        engine.entries_seen += worker_entries;
+        engine.bytes_seen += worker_bytes;
+    }
+
+    let mut root = None;
+    for node_id in (0..frontier.len()).rev() {
+        let Some(frontier_node) = frontier[node_id].take() else {
+            continue;
+        };
+        let FrontierNode {
+            node,
+            identity,
+            discovery_sequence,
+            enumeration_complete,
+            authorization_complete,
+            parent_id,
+        } = frontier_node;
+        let directory_complete = enumeration_complete
+            && authorization_complete
+            && node.unknown_gaps == 0
+            && identity.object.is_some();
+        let parent_path = parent_id.map(|id| {
+            frontier[id]
+                .as_ref()
+                .expect("frontier parent outlives child")
+                .node
+                .path
+                .clone()
+        });
+        engine
+            .sink
+            .record_directory(
+                &node.path,
+                parent_path.as_deref(),
+                discovery_sequence,
+                &node,
+                &identity,
+                directory_complete,
+                parent_id.is_none(),
+            )
+            .map_err(|message| engine.store_error("record frontier directory", message))?;
+        if let Some(parent_id) = parent_id {
+            let parent = frontier[parent_id]
+                .as_mut()
+                .expect("frontier parent outlives child");
+            parent.authorization_complete &= directory_complete;
+            parent.node.absorb_dir_rollup(&node);
+        } else {
+            root = Some(node);
+        }
+    }
+    let root = root.expect("root frontier is always present");
+    let summary = engine.summary(0, Some(&root));
+    let result = ScanResult {
+        root,
+        cancelled,
+        entries_seen: engine.entries_seen,
+        policy_skips: engine.policy_skips,
+        duration_ms: 0,
+        gaps: std::mem::take(&mut engine.gaps),
+        gap_overflow: engine.gap_overflow,
+        authorization_items: Vec::new(),
+        scan_id: None,
+    };
+    Ok((result, summary))
+}
+
+fn normalize_scan_options(opts: &ScanOptions) -> Result<ScanOptions, ScanError> {
+    // Rule 12 applies at the root too: a target that cannot be listed is an
+    // error report, never an empty success.
+    let root_meta = fs::symlink_metadata(&opts.target).map_err(|_| ScanError::InvalidTarget {
+        path: opts.target.clone(),
+    })?;
+    if !root_meta.is_dir() {
+        return Err(ScanError::InvalidTarget {
+            path: opts.target.clone(),
+        });
+    }
+
+    // ReadDir preserves lexical aliases such as `.npm/../Documents` in every
+    // descendant path it emits. Resolve the selected directory once so scan
+    // authority and deletion policy describe the same filesystem namespace.
+    // The symlink_metadata check above intentionally happens first so a final
+    // symlink is still rejected as a scan root.
+    let target =
+        canonicalize_existing_path(&opts.target).map_err(|_| ScanError::InvalidTarget {
+            path: opts.target.clone(),
+        })?;
+    let mut normalized_opts = opts.clone();
+    normalized_opts.target = target;
+    if !normalized_opts.home_path.is_empty() {
+        if let Ok(home) = canonicalize_existing_path(Path::new(&normalized_opts.home_path)) {
+            normalized_opts.home_path = home.to_string_lossy().into_owned();
+        }
+    }
+    normalized_opts.preserve_prefixes = normalized_opts
+        .preserve_prefixes
+        .iter()
+        .map(|path| canonicalize_existing_path(path).unwrap_or_else(|_| path.clone()))
+        .collect();
+    Ok(normalized_opts)
+}
+
+fn run_prepared_scan<S: ScanSink>(
+    normalized_opts: ScanOptions,
+    cancel: &AtomicBool,
+    progress_cb: &mut dyn FnMut(&Progress),
+    sink: S,
+    started: Instant,
+) -> Result<ScanResult, ScanError> {
+    let entry_budget = (normalized_opts.max_entries > 0)
+        .then(|| Arc::new(AtomicU64::new(normalized_opts.max_entries)));
+    let mut engine = Engine {
+        policy_target: normalized_opts.target.clone(),
+        cancel,
+        entry_budget,
+        mount_ctx: MountContext::for_current_system(),
+        progress_cb,
+        entries_seen: 0,
+        bytes_seen: 0,
+        gaps: Vec::new(),
+        gap_overflow: 0,
+        policy_skips: 0,
+        last_progress_emit: None,
+        sequence: 0,
+        sink,
+        opts: normalized_opts,
+    };
+
+    if let Err(message) = engine.sink.configure(&engine.opts) {
+        let error = engine.store_error("configure", message);
+        return finish_failed(&mut engine, error, started);
+    }
+
+    let (root, cancelled, _) = match walk_engine(&mut engine) {
+        Ok(result) => result,
+        Err(error) => return finish_failed(&mut engine, error, started),
+    };
+
+    let mut summary = engine.summary(0, Some(&root));
+    let completion = if cancelled {
+        ScanCompletion::Cancelled
+    } else {
+        ScanCompletion::Complete
+    };
+    if let Err(message) = engine.sink.finish(completion, &mut summary, started) {
+        let error = engine.store_error("finalize", message);
+        return finish_failed(&mut engine, error, started);
+    }
+
+    Ok(ScanResult {
+        root,
+        cancelled,
+        entries_seen: engine.entries_seen,
+        policy_skips: engine.policy_skips,
+        duration_ms: summary.duration_ms,
+        gaps: std::mem::take(&mut engine.gaps),
+        gap_overflow: engine.gap_overflow,
+        authorization_items: engine.sink.take_authorization_items(),
+        scan_id: None,
+    })
+}
+
+fn finish_failed<S: ScanSink>(
+    engine: &mut Engine<'_, S>,
+    error: ScanError,
+    started: Instant,
+) -> Result<ScanResult, ScanError> {
+    let mut summary = engine.summary(0, None);
+    match engine
+        .sink
+        .finish(ScanCompletion::Failed, &mut summary, started)
+    {
+        Ok(()) => Err(error),
+        Err(message) => {
+            Err(engine.store_error("finalize failed scan", format!("{error}; {message}")))
+        }
+    }
+}
+
+fn walk_engine<S: ScanSink>(
+    engine: &mut Engine<'_, S>,
+) -> Result<(DirNode, bool, bool), ScanError> {
+    let target = engine.opts.target.clone();
+    let root_info = walker::read_file_info(&target).map_err(|_| ScanError::InvalidTarget {
+        path: target.clone(),
+    })?;
+    walk_engine_from_root(engine, root_info, 0, None, true)
+}
+
+fn walk_engine_from_root<S: ScanSink>(
+    engine: &mut Engine<'_, S>,
+    root_info: walker::FileInfo,
+    discovery_sequence: u64,
+    parent_path: Option<&Path>,
+    is_scan_root: bool,
+) -> Result<(DirNode, bool, bool), ScanError> {
+    let target = root_info.path.clone();
+    let root_iterator =
+        walker::DirectoryReader::open(&target).map_err(|err| ScanError::TargetUnreadable {
+            path: target.clone(),
+            status: walker::gap_status_for(&err),
+        })?;
+
+    let estimated_root = engine.mount_ctx.is_estimate(&target);
+    let mut stack = vec![Frame {
+        node: DirNode {
+            estimated: estimated_root,
+            ..DirNode::empty(target)
+        },
+        iterator: root_iterator,
+        identity: Some(root_info.metadata_identity),
+        discovery_sequence,
+        authorization_complete: true,
+    }];
+
+    let mut cancelled = false;
+
+    loop {
+        match engine.observe(&mut stack)? {
+            Step::Done => break,
+            Step::Cancelled => {
+                cancelled = true;
+                break;
+            }
+            Step::Continue => {}
+            Step::Finalize => {
+                let finished = stack.pop().expect("frame existed for finalize");
+                if stack.is_empty() {
+                    // Root finalized: nothing above it to absorb into.
+                    stack.push(finished);
+                    break;
+                }
+
+                let Frame {
+                    node,
+                    iterator: _,
+                    identity,
+                    discovery_sequence,
+                    authorization_complete,
+                } = finished;
+                let identity_available = identity
+                    .as_ref()
+                    .is_some_and(|identity| identity.object.is_some());
+                let directory_complete =
+                    authorization_complete && node.unknown_gaps == 0 && identity_available;
+                let parent_path = stack.last().expect("parent frame exists").node.path.clone();
+                if let Err(message) = engine.sink.record_directory(
+                    &node.path,
+                    Some(&parent_path),
+                    discovery_sequence,
+                    &node,
+                    identity.as_ref().expect("child directory has identity"),
+                    directory_complete,
+                    false,
+                ) {
+                    return Err(engine.store_error("record directory", message));
+                }
+                let parent = stack.last_mut().expect("parent frame exists");
+                parent.authorization_complete &= directory_complete;
+                if engine.sink.retains_children() {
+                    parent.node.absorb_dir(node);
+                } else {
+                    parent.node.absorb_dir_rollup(&node);
+                }
+            }
+            Step::Descend { info, sequence } => {
+                let path = info.path.clone();
+                let inherited_estimate = stack.last().is_some_and(|frame| frame.node.estimated);
+                match walker::DirectoryReader::open(&path) {
+                    Ok(iterator) => {
+                        let estimated = engine.mount_ctx.is_estimate(&path) || inherited_estimate;
+                        stack.push(Frame {
+                            node: DirNode {
+                                estimated,
+                                ..DirNode::empty(path.clone())
+                            },
+                            iterator,
+                            identity: Some(info.metadata_identity),
+                            discovery_sequence: sequence,
+                            authorization_complete: true,
+                        });
+                    }
+                    Err(err) => {
+                        // A directory that lists its children for us but then
+                        // refuses re-listing is rare; treat as any other gap.
+                        let status = walker::gap_status_for(&err);
+                        engine.record_gap(path.clone(), status)?;
+                        if let Some(parent) = stack.last_mut() {
+                            parent.node.note_gap();
+                            parent.authorization_complete = false;
+                        }
+                    }
+                }
+            }
+            Step::Measure { info, sequence } => {
+                let parent = stack.last_mut().expect("file has a parent frame");
+                measure_file(engine, parent, info, sequence)?;
+            }
+        }
+    }
+
+    if cancelled {
+        // Unwind partial frames upward so the returned tree stays internally
+        // consistent with whatever was actually measured.
+        let retains_children = engine.sink.retains_children();
+        while stack.len() > 1 {
+            let finished = stack.pop().expect("stack length > 1");
+            if !retains_children {
+                let parent_path = stack
+                    .last()
+                    .expect("parent frame exists during unwind")
+                    .node
+                    .path
+                    .clone();
+                engine
+                    .sink
+                    .record_partial_directory(
+                        &finished.node.path,
+                        Some(&parent_path),
+                        finished.discovery_sequence,
+                        &finished.node,
+                        finished
+                            .identity
+                            .as_ref()
+                            .expect("child directory has identity"),
+                    )
+                    .map_err(|message| engine.store_error("record partial directory", message))?;
+            }
+            if let Some(parent) = stack.last_mut() {
+                if retains_children {
+                    parent.node.absorb_dir(finished.node);
+                } else {
+                    parent.node.absorb_dir_rollup(&finished.node);
+                }
+            }
+        }
+    }
+
+    debug_assert_eq!(stack.len(), 1, "exactly the root frame remains");
+    let root_frame = stack.pop().expect("root frame");
+    let root_complete = !cancelled
+        && root_frame.authorization_complete
+        && root_frame.node.unknown_gaps == 0
+        && root_frame
+            .identity
+            .as_ref()
+            .is_some_and(|identity| identity.object.is_some());
+    let root = root_frame.node;
+    if let Err(message) = engine.sink.record_directory(
+        &root.path,
+        parent_path,
+        root_frame.discovery_sequence,
+        &root,
+        root_frame
+            .identity
+            .as_ref()
+            .expect("root directory has identity"),
+        root_complete,
+        is_scan_root,
+    ) {
+        return Err(engine.store_error("record root", message));
+    }
+
+    Ok((root, cancelled, root_complete))
+}
+
+fn measure_file<S: ScanSink>(
+    engine: &mut Engine<'_, S>,
+    parent: &mut Frame,
+    info: walker::FileInfo,
+    sequence: u64,
+) -> Result<(), ScanError> {
+    let counts_toward_unique = engine
+        .sink
+        .register_hardlink(&info)
+        .map_err(|message| engine.store_error("register hardlink", message))?;
+    let duplicate_link = !counts_toward_unique;
+    if counts_toward_unique {
+        engine.bytes_seen += info.logical_bytes;
+    }
+
+    let notable = fold::classify_notability(
+        info.logical_bytes,
+        info.modified_epoch,
+        engine.opts.now_epoch_secs,
+        &info.path,
+        engine.opts.large_bytes,
+        engine.opts.stale_secs,
+        &engine.opts.preserve_prefixes,
+    );
+    engine
+        .sink
+        .record_file(
+            &parent.node.path,
+            sequence,
+            &info,
+            duplicate_link,
+            counts_toward_unique,
+            notable.is_some(),
+            parent.node.estimated,
+        )
+        .map_err(|message| engine.store_error("record file", message))?;
+
+    if info.metadata_identity.object.is_none() {
+        parent.authorization_complete = false;
+    }
+
+    match notable {
+        Some(_) => {
+            let file_node = walker::build_file_node(&info, duplicate_link, counts_toward_unique);
+            if engine.sink.retains_children() {
+                parent.node.absorb_file(&file_node);
+            } else {
+                parent.node.absorb_file_rollup(&file_node);
+            }
+        }
+        None => {
+            let age = fold::age_secs(info.modified_epoch, engine.opts.now_epoch_secs);
+            let band = fold::fold_band(age, engine.opts.stale_secs);
+            parent.node.fold_file(
+                info.logical_bytes,
+                info.allocated_bytes,
+                counts_toward_unique,
+                band,
+            );
+        }
+    }
+    engine.tick(&info.path);
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::scan::model::{FileNode, TreeNode};
+    use rusqlite::Connection;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use std::time::{Duration, SystemTime};
+    use tempfile::tempdir;
+
+    /// Unique temp workspace with RAII cleanup.
+    struct TempTree(PathBuf);
+
+    impl TempTree {
+        fn new(tag: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!("pangkas-{tag}-{nanos}"));
+            fs::create_dir_all(&path).expect("create temp root");
+            TempTree(path)
+        }
+
+        fn dir(&self, rel: &str) -> PathBuf {
+            let p = self.0.join(rel);
+            fs::create_dir_all(&p).expect("mkdir");
+            p
+        }
+
+        fn file_with_size(&self, rel: &str, size: usize) -> PathBuf {
+            let p = self.0.join(rel);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).expect("mkdir");
+            }
+            fs::write(&p, vec![b'x'; size]).expect("write file");
+            p
+        }
+        /// Set mtime to `days` days BEFORE the injected now. Negative values
+        /// land in the future and clamp to age zero.
+        fn set_age_days(&self, rel: &str, days: i64) {
+            let p = self.0.join(rel);
+            let mtime =
+                SystemTime::UNIX_EPOCH + Duration::from_secs((NOW - days * DAY).max(0) as u64);
+            let f = fs::OpenOptions::new()
+                .append(true)
+                .open(&p)
+                .expect("open for times");
+            f.set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(mtime)
+                    .set_accessed(mtime),
+            )
+            .expect("set times");
+        }
+    }
+
+    impl Drop for TempTree {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const NOW: i64 = 1_700_000_000;
+    const DAY: i64 = 86_400;
+    const STALE_SECS: u64 = 90 * 86_400;
+    const LARGE_BYTES: u64 = 1_000;
+
+    fn default_opts(target: PathBuf) -> ScanOptions {
+        ScanOptions {
+            target,
+            stale_secs: STALE_SECS,
+            large_bytes: LARGE_BYTES,
+            preserve_prefixes: Vec::new(),
+            home_path: String::new(),
+            now_epoch_secs: NOW,
+            max_entries: 0,
+        }
+    }
+
+    fn quiet_scan(opts: &ScanOptions) -> ScanResult {
+        run_scan(opts, &AtomicBool::new(false), &mut |_| {}).expect("scan ok")
+    }
+
+    fn file_by_name<'a>(dir: &'a DirNode, name: &str) -> Option<&'a FileNode> {
+        dir.children.iter().find_map(|c| match c {
+            TreeNode::File(f) if f.path.file_name().is_some_and(|n| n == name) => Some(f),
+            _ => None,
+        })
+    }
+
+    fn dir_child<'a>(dir: &'a DirNode, name: &str) -> Option<&'a DirNode> {
+        dir.children.iter().find_map(|c| match c {
+            TreeNode::Dir(d) if d.path.file_name().is_some_and(|n| n == name) => Some(d),
+            _ => None,
+        })
+    }
+
+    fn assert_same_rollups(left: &DirNode, right: &DirNode) {
+        assert_eq!(left.logical_bytes, right.logical_bytes);
+        assert_eq!(left.allocated_bytes, right.allocated_bytes);
+        assert_eq!(left.allocated_known, right.allocated_known);
+        assert_eq!(left.notable_files, right.notable_files);
+        assert_eq!(left.directories, right.directories);
+        assert_eq!(left.folded_files, right.folded_files);
+        assert_eq!(left.folded_bytes, right.folded_bytes);
+        assert_eq!(left.age_bands, right.age_bands);
+        assert_eq!(left.unknown_gaps, right.unknown_gaps);
+        assert_eq!(left.estimated, right.estimated);
+    }
+
+    #[derive(Debug)]
+    struct StoredRow {
+        parent_path: Option<String>,
+        kind: i64,
+        visible: bool,
+        deletion_authorized: bool,
+        logical_bytes: i64,
+        cleanup_bytes: i64,
+        allocated_bytes: Option<i64>,
+        is_symlink: bool,
+        duplicate_link: bool,
+        counts_toward_unique: bool,
+        directory_complete: bool,
+        notable_files: i64,
+        directories: i64,
+        folded_files: i64,
+        folded_bytes: i64,
+        age0_files: i64,
+        age0_bytes: i64,
+        age1_files: i64,
+        age1_bytes: i64,
+        unknown_gaps: i64,
+        metadata_kind: i64,
+        metadata_bytes: i64,
+        modified_secs: i64,
+        modified_nanos: i64,
+        changed_secs: i64,
+        changed_nanos: i64,
+        object_device: Option<Vec<u8>>,
+        object_inode: Option<Vec<u8>>,
+        object_file_id: Option<Vec<u8>>,
+        verdict: i64,
+        large: bool,
+        stale: bool,
+    }
+
+    fn stored_row(connection: &Connection, path: &Path) -> StoredRow {
+        connection
+            .query_row(
+                "SELECT parent_path, kind, visible, deletion_authorized,
+                        logical_bytes, cleanup_bytes, allocated_bytes,
+                        is_symlink, duplicate_link, counts_toward_unique,
+                        directory_complete, notable_files, directories,
+                        folded_files, folded_bytes, age0_files, age0_bytes,
+                        age1_files, age1_bytes, unknown_gaps, metadata_kind,
+                        metadata_bytes, modified_secs, modified_nanos,
+                        changed_secs, changed_nanos, object_device, object_inode,
+                        object_file_id, verdict, large, stale
+                   FROM entries WHERE path = ?1",
+                [path.to_string_lossy().as_ref()],
+                |row| {
+                    Ok(StoredRow {
+                        parent_path: row.get(0)?,
+                        kind: row.get(1)?,
+                        visible: row.get::<_, i64>(2)? != 0,
+                        deletion_authorized: row.get::<_, i64>(3)? != 0,
+                        logical_bytes: row.get(4)?,
+                        cleanup_bytes: row.get(5)?,
+                        allocated_bytes: row.get(6)?,
+                        is_symlink: row.get::<_, i64>(7)? != 0,
+                        duplicate_link: row.get::<_, i64>(8)? != 0,
+                        counts_toward_unique: row.get::<_, i64>(9)? != 0,
+                        directory_complete: row.get::<_, i64>(10)? != 0,
+                        notable_files: row.get(11)?,
+                        directories: row.get(12)?,
+                        folded_files: row.get(13)?,
+                        folded_bytes: row.get(14)?,
+                        age0_files: row.get(15)?,
+                        age0_bytes: row.get(16)?,
+                        age1_files: row.get(17)?,
+                        age1_bytes: row.get(18)?,
+                        unknown_gaps: row.get(19)?,
+                        metadata_kind: row.get(20)?,
+                        metadata_bytes: row.get(21)?,
+                        modified_secs: row.get(22)?,
+                        modified_nanos: row.get(23)?,
+                        changed_secs: row.get(24)?,
+                        changed_nanos: row.get(25)?,
+                        object_device: row.get(26)?,
+                        object_inode: row.get(27)?,
+                        object_file_id: row.get(28)?,
+                        verdict: row.get(29)?,
+                        large: row.get::<_, i64>(30)? != 0,
+                        stale: row.get::<_, i64>(31)? != 0,
+                    })
+                },
+            )
+            .unwrap_or_else(|error| panic!("stored entry row for {}: {error}", path.display()))
+    }
+
+    fn store_meta(connection: &Connection, key: &str) -> Vec<u8> {
+        connection
+            .query_row("SELECT value FROM scan_meta WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
+            .expect("stored metadata")
+    }
+
+    #[test]
+    fn basic_tree_folds_recent_small_and_crosses_notable() {
+        let tree = TempTree::new("basic");
+        tree.dir("recent-dir");
+        tree.file_with_size("recent-dir/small.txt", 10);
+        tree.set_age_days("recent-dir/small.txt", 0);
+        tree.file_with_size("big.bin", 2_000);
+        tree.set_age_days("big.bin", 0);
+        tree.file_with_size("old.log", 20);
+        tree.set_age_days("old.log", 120);
+
+        let result = quiet_scan(&default_opts(tree.0.clone()));
+        assert!(!result.cancelled);
+        let root = &result.root;
+
+        assert!(file_by_name(root, "big.bin").is_some());
+        assert!(file_by_name(root, "old.log").is_some());
+        assert!(file_by_name(root, "small.txt").is_none());
+
+        let recent = dir_child(root, "recent-dir").expect("child dir");
+        assert_eq!(recent.folded_files, 1);
+        assert_eq!(recent.folded_bytes, 10);
+        assert_eq!(recent.age_bands[0].files, 1);
+
+        assert_eq!(root.logical_bytes, 2_000 + 20 + 10);
+        assert_eq!(root.notable_files, 2);
+        assert_eq!(root.folded_files, 1);
+    }
+
+    #[test]
+    fn hardlinks_count_once_but_cross_twice_when_both_notable() {
+        let tree = TempTree::new("hardlink");
+        let original = tree.file_with_size("original.bin", 3_000);
+        let link = tree.0.join("alias.bin");
+        fs::hard_link(&original, &link).expect("hard link");
+
+        let result = quiet_scan(&default_opts(tree.0.clone()));
+        let a = file_by_name(&result.root, "original.bin").expect("original");
+        let b = file_by_name(&result.root, "alias.bin").expect("alias");
+
+        // Exactly one representative counts toward unique totals.
+        assert_ne!(a.counts_toward_unique, b.counts_toward_unique);
+        // Both cross so receipts stay complete.
+        assert!(a.counts_toward_unique || b.counts_toward_unique);
+
+        // Totals count the shared object once.
+        assert_eq!(result.root.logical_bytes, 3_000);
+    }
+
+    #[test]
+    fn fresh_small_hardlinks_fold_twice_but_count_bytes_once() {
+        let tree = TempTree::new("folded-hardlink");
+        let original = tree.file_with_size("original.bin", 100);
+        fs::hard_link(&original, tree.0.join("alias.bin")).expect("hard link");
+        let expected_allocated = fs::symlink_metadata(&original).expect("metadata").blocks() * 512;
+
+        let result = quiet_scan(&default_opts(tree.0.clone()));
+
+        assert_eq!(result.entries_seen, 2);
+        assert_eq!(result.root.folded_files, 2);
+        assert_eq!(result.root.folded_bytes, 100);
+        assert_eq!(result.root.logical_bytes, 100);
+        assert_eq!(result.root.allocated_bytes, expected_allocated);
+        assert!(result.root.allocated_known);
+        assert_eq!(result.root.age_bands[0].files, 2);
+        assert_eq!(result.root.age_bands[0].bytes, 100);
+    }
+
+    #[test]
+    fn folded_file_propagates_allocated_bytes() {
+        let tree = TempTree::new("folded-allocation");
+        let file = tree.file_with_size("small.bin", 10);
+        let expected_allocated = fs::symlink_metadata(&file).expect("metadata").blocks() * 512;
+
+        let result = quiet_scan(&default_opts(tree.0.clone()));
+
+        assert_eq!(result.root.folded_files, 1);
+        assert_eq!(result.root.logical_bytes, 10);
+        assert_eq!(result.root.allocated_bytes, expected_allocated);
+        assert!(result.root.allocated_known);
+    }
+
+    #[test]
+    fn recording_policy_gap_keeps_path_without_recounting_entry() {
+        let cancel = AtomicBool::new(false);
+        let mut progress = |_: &Progress| {};
+        let mut engine = Engine {
+            opts: default_opts(PathBuf::from("scan")),
+            policy_target: PathBuf::from("scan"),
+            cancel: &cancel,
+            entry_budget: None,
+            mount_ctx: MountContext::empty(),
+            progress_cb: &mut progress,
+            entries_seen: 1,
+            bytes_seen: 0,
+            gaps: Vec::new(),
+            gap_overflow: 0,
+            policy_skips: 0,
+            last_progress_emit: None,
+            sequence: 0,
+            sink: MemorySink::default(),
+        };
+        let skipped = PathBuf::from("scan/excluded");
+
+        engine
+            .record_policy_skip_at(2, skipped.clone())
+            .expect("memory sink accepts gaps");
+
+        assert_eq!(engine.entries_seen, 1);
+        assert_eq!(engine.policy_skips, 1);
+        assert_eq!(engine.gaps.len(), 1);
+        assert_eq!(engine.gaps[0].path, skipped);
+        assert_eq!(engine.gaps[0].status, GapStatus::ExcludedMount);
+    }
+
+    #[test]
+    fn symlinks_never_recursed_and_reported_as_links() {
+        let outside = std::env::temp_dir().join(format!(
+            "pangkas-outside-{}",
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&outside).expect("outside dir");
+        fs::write(outside.join("hidden-target.txt"), vec![b'z'; 999]).expect("outside file");
+
+        let tree = TempTree::new("symlink");
+        tree.dir("real-dir");
+        tree.file_with_size("real-dir/keep.txt", 50);
+        let link = tree.0.join("link-to-outside");
+        std::os::unix::fs::symlink(&outside, &link).expect("symlink dir");
+
+        // Small large-line so both keep.txt and the ~110-byte symlink cross.
+        let mut opts = default_opts(tree.0.clone());
+        opts.large_bytes = 40;
+        let result = quiet_scan(&opts);
+        let link_node =
+            file_by_name(&result.root, "link-to-outside").expect("symlink crosses as file-like");
+        assert!(link_node.is_symlink);
+        assert!(link_node.counts_toward_unique);
+        assert!(link_node.is_symlink);
+
+        // Rule 2: nothing from the target of the symlink appears anywhere.
+        let dumped = format!("{result:?}");
+        assert!(!dumped.contains("hidden-target"));
+
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn denied_dirs_become_gaps_and_siblings_continue() {
+        let tree = TempTree::new("denied");
+        tree.dir("locked");
+        tree.file_with_size("locked/secret.txt", 100);
+        tree.file_with_size("visible.txt", 2_000);
+
+        let locked = tree.0.join("locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("chmod");
+
+        // Running as root defeats chmod-based denial; skip rather than lie.
+        if fs::read_dir(&locked).is_ok() {
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("restore perms");
+            return;
+        }
+
+        let result = quiet_scan(&default_opts(tree.0.clone()));
+        assert_eq!(result.root.unknown_gaps, 1);
+        assert_eq!(result.gaps.len(), 1);
+        assert_eq!(result.gaps[0].status, GapStatus::PermissionDenied);
+
+        // Rule 11: sibling content continues.
+        assert!(file_by_name(&result.root, "visible.txt").is_some());
+        // Rule 12: denied subtree is unknown, not measured zero.
+        assert_eq!(result.root.logical_bytes, 2_000);
+
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("cleanup chmod");
+    }
+
+    #[test]
+    fn unicode_names_and_deep_nesting_survive() {
+        let tree = TempTree::new("unicode");
+        let deep_rel = (0..40)
+            .map(|i| format!("lvl-{i}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        tree.file_with_size(&format!("{deep_rel}/🦀-cache-file"), 30);
+
+        let result = quiet_scan(&default_opts(tree.0.clone()));
+        assert_eq!(result.root.folded_files, 1);
+        assert_eq!(result.root.directories, 40);
+        assert_eq!(result.root.logical_bytes, 30);
+    }
+
+    #[test]
+    fn preserved_prefix_promotes_small_fresh_file() {
+        let tree = TempTree::new("preserved");
+        tree.dir(".npm-cache");
+        tree.file_with_size(".npm-cache/tiny.json", 12);
+
+        let mut opts = default_opts(tree.0.clone());
+        opts.preserve_prefixes = vec![tree.0.join(".npm-cache")];
+        let result = quiet_scan(&opts);
+
+        // The promoted file lives inside the preserved directory.
+        let cache_dir = dir_child(&result.root, ".npm-cache").expect("dir");
+        assert!(file_by_name(cache_dir, "tiny.json").is_some());
+        assert_eq!(result.root.folded_files, 0);
+    }
+
+    #[test]
+    fn cancellation_returns_partial_consistent_tree() {
+        let tree = TempTree::new("cancel");
+        tree.dir("a");
+        tree.dir("b");
+        tree.file_with_size("a/x", 10);
+        tree.file_with_size("b/y", 10);
+
+        let cancel = AtomicBool::new(true); // cancelled before we even start
+        let result =
+            run_scan(&default_opts(tree.0.clone()), &cancel, &mut |_| {}).expect("partial scan ok");
+        assert!(result.cancelled);
+        assert!(result.root.logical_bytes <= 20);
+    }
+
+    #[test]
+    fn nested_stored_cancellation_persists_unfinished_parent_rows() {
+        let tree = TempTree::new("stored-nested-cancel");
+        tree.file_with_size("first/second/third/item.bin", 2_000);
+        let root_path = canonicalize_existing_path(&tree.0).expect("canonical root");
+        let opts = default_opts(root_path.clone());
+
+        let memory_cancel = AtomicBool::new(false);
+        let memory = run_scan(&opts, &memory_cancel, &mut |progress| {
+            if progress.entries_seen >= 3 {
+                memory_cancel.store(true, Ordering::Relaxed);
+            }
+        })
+        .expect("memory cancellation");
+        assert!(memory.cancelled);
+        assert!(memory
+            .authorization_items
+            .iter()
+            .all(|item| item.kind == ItemKind::File));
+
+        let store_dir = tempdir().expect("store directory");
+        let store_path = store_dir.path().join("nested-cancel.sqlite3");
+        let store_cancel = AtomicBool::new(false);
+        let stored = run_scan_to_store(
+            &opts,
+            &store_cancel,
+            &mut |progress| {
+                if progress.entries_seen >= 3 {
+                    store_cancel.store(true, Ordering::Relaxed);
+                }
+            },
+            &store_path,
+            test_store_quota(),
+        )
+        .expect("stored cancellation");
+
+        assert!(stored.cancelled);
+        assert_same_rollups(&memory.root, &stored.root);
+        assert!(stored.root.children.is_empty());
+
+        let connection = Connection::open(&store_path).expect("open store");
+        assert_eq!(store_meta(&connection, "complete"), vec![0]);
+        assert_eq!(store_meta(&connection, "status"), b"cancelled");
+        let paths = [
+            root_path.clone(),
+            root_path.join("first"),
+            root_path.join("first/second"),
+            root_path.join("first/second/third"),
+            root_path.join("first/second/third/item.bin"),
+        ];
+        for path in paths {
+            let row = stored_row(&connection, &path);
+            assert!(!row.deletion_authorized);
+            if path != root_path.join("first/second/third/item.bin") {
+                assert!(!row.directory_complete);
+            }
+        }
+        assert_eq!(
+            stored_row(&connection, &root_path.join("first")).parent_path,
+            Some(root_path.to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            stored_row(&connection, &root_path.join("first/second")).parent_path,
+            Some(root_path.join("first").to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            stored_row(&connection, &root_path.join("first/second/third")).parent_path,
+            Some(
+                root_path
+                    .join("first/second")
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
+        let authorized: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM entries WHERE deletion_authorized = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("authorization count");
+        assert_eq!(authorized, 0);
+    }
+
+    #[test]
+    fn invalid_targets_error_cleanly() {
+        let missing = default_opts(PathBuf::from("/nonexistent/pangkas/path"));
+        assert!(matches!(
+            run_scan(&missing, &AtomicBool::new(false), &mut |_| {}),
+            Err(ScanError::InvalidTarget { .. })
+        ));
+
+        let tree = TempTree::new("notdir");
+        let file_target = tree.file_with_size("plain.txt", 5);
+        assert!(matches!(
+            run_scan(
+                &default_opts(file_target),
+                &AtomicBool::new(false),
+                &mut |_| {}
+            ),
+            Err(ScanError::InvalidTarget { .. })
+        ));
+    }
+
+    fn test_store_quota() -> StoreQuota {
+        StoreQuota {
+            budget_bytes: 64 * 1024 * 1024,
+            protected_reserve_bytes: 0,
+        }
+    }
+
+    fn identity_column(value: Option<u64>) -> Option<Vec<u8>> {
+        value.map(u64::to_be_bytes).map(Vec::from)
+    }
+
+    #[test]
+    fn stored_scan_matches_memory_rollups_and_persists_entry_facts() {
+        let tree = TempTree::new("stored-parity");
+        let root_path = canonicalize_existing_path(&tree.0).expect("canonical root");
+        tree.file_with_size("fresh.tmp", 12);
+        tree.file_with_size("old.log", 20);
+        tree.set_age_days("old.log", 120);
+        tree.file_with_size("large.bin", 2_000);
+        let original = tree.file_with_size("hard-original.bin", 2_000);
+        let alias = tree.0.join("hard-alias.bin");
+        fs::hard_link(&original, &alias).expect("hard link");
+        tree.dir("preserved");
+        tree.file_with_size("preserved/tiny.cache", 8);
+        tree.file_with_size(".npm/_cacache/index.json", 12);
+
+        let outside = TempTree::new("stored-parity-outside");
+        outside.file_with_size("not-scanned.txt", 999);
+        let symlink = root_path.join("link-to-outside");
+        std::os::unix::fs::symlink(&outside.0, &symlink).expect("symlink");
+
+        let mut opts = default_opts(root_path.clone());
+        opts.home_path = root_path.to_string_lossy().into_owned();
+        opts.preserve_prefixes = vec![root_path.join("preserved"), root_path.join(".npm")];
+
+        let memory = quiet_scan(&opts);
+        let store_dir = tempdir().expect("store directory");
+        let store_path = store_dir.path().join("parity.sqlite3");
+        let stored = run_scan_to_store(
+            &opts,
+            &AtomicBool::new(false),
+            &mut |_| {},
+            &store_path,
+            test_store_quota(),
+        )
+        .expect("stored scan");
+
+        assert!(!stored.cancelled);
+        assert_same_rollups(&memory.root, &stored.root);
+        assert_eq!(memory.entries_seen, stored.entries_seen);
+        assert_eq!(memory.policy_skips, stored.policy_skips);
+        assert_eq!(memory.gaps, stored.gaps);
+        assert_eq!(memory.gap_overflow, stored.gap_overflow);
+        assert!(stored.root.children.is_empty());
+        assert!(stored.authorization_items.is_empty());
+
+        let connection = Connection::open(&store_path).expect("open store");
+        let entry_count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))
+            .expect("entry count");
+        assert_eq!(entry_count as u64, stored.entries_seen + 1); // plus root
+
+        let root = stored_row(&connection, &root_path);
+        assert_eq!(root.kind, 0);
+        assert!(!root.visible);
+        assert!(!root.deletion_authorized);
+        assert!(root.directory_complete);
+        assert_eq!(root.logical_bytes as u64, stored.root.logical_bytes);
+        assert_eq!(
+            root.allocated_bytes.map(|bytes| bytes as u64),
+            stored
+                .root
+                .allocated_known
+                .then_some(stored.root.allocated_bytes)
+        );
+        assert_eq!(root.notable_files as u64, stored.root.notable_files);
+        assert_eq!(root.directories as u64, stored.root.directories);
+        assert_eq!(root.folded_files as u64, stored.root.folded_files);
+        assert_eq!(root.folded_bytes as u64, stored.root.folded_bytes);
+        assert_eq!(root.age0_files as u64, stored.root.age_bands[0].files);
+        assert_eq!(root.age0_bytes as u64, stored.root.age_bands[0].bytes);
+        assert_eq!(root.age1_files as u64, stored.root.age_bands[1].files);
+        assert_eq!(root.age1_bytes as u64, stored.root.age_bands[1].bytes);
+        assert_eq!(root.unknown_gaps as u64, stored.root.unknown_gaps);
+
+        let folded = stored_row(&connection, &root_path.join("fresh.tmp"));
+        assert_eq!(folded.kind, 1);
+        assert!(!folded.visible);
+        assert!(folded.deletion_authorized);
+        assert_eq!(folded.logical_bytes, 12);
+        assert_eq!(folded.cleanup_bytes, 12);
+        assert!(folded.counts_toward_unique);
+        assert!(!folded.duplicate_link);
+
+        let promoted_row = stored_row(&connection, &root_path.join("preserved/tiny.cache"));
+        assert!(promoted_row.visible);
+        assert!(promoted_row.deletion_authorized);
+        assert_eq!(promoted_row.logical_bytes, 8);
+        assert_eq!(
+            promoted_row.parent_path,
+            Some(root_path.join("preserved").to_string_lossy().into_owned())
+        );
+
+        let preserved_dir = stored_row(&connection, &root_path.join("preserved"));
+        let preserved_classification = Classifier::new(
+            &opts.home_path,
+            compile_target_platform(),
+            opts.now_epoch_secs as u64,
+            opts.stale_secs,
+            opts.large_bytes,
+        )
+        .classify_index(
+            &root_path.join("preserved").to_string_lossy(),
+            preserved_dir.logical_bytes as u64,
+            None,
+            true,
+        );
+        assert_eq!(
+            preserved_dir.verdict,
+            verdict_code(if preserved_classification.verdict_safe {
+                "safe"
+            } else {
+                "review"
+            })
+        );
+        assert_eq!(preserved_dir.large, preserved_classification.large);
+        assert_eq!(preserved_dir.stale, preserved_classification.stale);
+
+        let npm_row = stored_row(&connection, &root_path.join(".npm/_cacache/index.json"));
+        let npm_classification = Classifier::new(
+            &opts.home_path,
+            compile_target_platform(),
+            opts.now_epoch_secs as u64,
+            opts.stale_secs,
+            opts.large_bytes,
+        )
+        .classify(
+            &root_path.join(".npm/_cacache/index.json").to_string_lossy(),
+            12,
+            Some(NOW),
+            false,
+        );
+        assert_eq!(npm_row.verdict, verdict_code(&npm_classification.verdict));
+        assert_eq!(npm_row.large, npm_classification.flags.large);
+        assert_eq!(npm_row.stale, npm_classification.flags.stale);
+
+        let old = file_by_name(&memory.root, "old.log").expect("old file");
+        let old_info = walker::read_file_info(&old.path).expect("old file info");
+        let old_row = stored_row(&connection, &old.path);
+        assert!(old_row.visible);
+        assert!(old_row.stale);
+        assert_eq!(
+            old_row.metadata_kind,
+            metadata_kind_code(old_info.metadata_identity.kind)
+        );
+        assert_eq!(
+            old_row.metadata_bytes as u64,
+            old_info.metadata_identity.metadata_bytes
+        );
+        assert_eq!(old_row.modified_secs, old_info.metadata_identity.modified.0);
+        assert_eq!(
+            old_row.modified_nanos,
+            old_info.metadata_identity.modified.1
+        );
+        assert_eq!(
+            old_row.changed_secs,
+            old_info.metadata_identity.changed_or_created.0
+        );
+        assert_eq!(
+            old_row.changed_nanos,
+            old_info.metadata_identity.changed_or_created.1
+        );
+        let (device, inode, file_id) = object_identity_columns(&old_info.metadata_identity);
+        assert_eq!(old_row.object_device, identity_column(device));
+        assert_eq!(old_row.object_inode, identity_column(inode));
+        assert_eq!(old_row.object_file_id, file_id);
+
+        let link_a = stored_row(&connection, &root_path.join("hard-original.bin"));
+        let link_b = stored_row(&connection, &root_path.join("hard-alias.bin"));
+        assert_ne!(link_a.duplicate_link, link_b.duplicate_link);
+        assert_ne!(link_a.counts_toward_unique, link_b.counts_toward_unique);
+        assert_eq!(link_a.object_device, link_b.object_device);
+        assert_eq!(link_a.object_inode, link_b.object_inode);
+        assert_eq!(link_a.cleanup_bytes + link_b.cleanup_bytes, 2_000);
+        let hardlink_identity_count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM hardlink_identities", [], |row| {
+                row.get(0)
+            })
+            .expect("hardlink identity count");
+        assert_eq!(hardlink_identity_count, 1);
+        let hardlink_platform: String = connection
+            .query_row(
+                "SELECT platform FROM hardlink_identities LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("hardlink platform");
+        assert_eq!(hardlink_platform, compile_target_platform());
+
+        let symlink_row = stored_row(&connection, &symlink);
+        assert!(symlink_row.is_symlink);
+        assert_eq!(symlink_row.metadata_kind, 2);
+        assert!(symlink_row.deletion_authorized);
+
+        assert_eq!(store_meta(&connection, "complete"), vec![1]);
+        assert_eq!(store_meta(&connection, "status"), b"complete");
+        assert_eq!(
+            store_meta(&connection, "entries_seen"),
+            stored.entries_seen.to_string().into_bytes()
+        );
+    }
+
+    #[test]
+    fn stored_scan_keeps_completed_children_out_of_memory() {
+        let tree = TempTree::new("stored-bounded");
+        tree.dir("files");
+        let root_path = canonicalize_existing_path(&tree.0).expect("canonical root");
+        for index in 0..256 {
+            tree.file_with_size(&format!("files/file-{index:04}.bin"), 2_000);
+        }
+
+        let mut opts = default_opts(root_path.clone());
+        opts.large_bytes = 1;
+        let store_dir = tempdir().expect("store directory");
+        let store_path = store_dir.path().join("bounded.sqlite3");
+        let result = run_scan_to_store(
+            &opts,
+            &AtomicBool::new(false),
+            &mut |_| {},
+            &store_path,
+            test_store_quota(),
+        )
+        .expect("stored scan");
+
+        assert!(result.root.children.is_empty());
+        assert!(result.authorization_items.is_empty());
+        assert_eq!(result.root.notable_files, 256);
+        assert_eq!(result.root.directories, 1);
+
+        let connection = Connection::open(&store_path).expect("open store");
+        let stored_files: i64 = connection
+            .query_row("SELECT COUNT(*) FROM entries WHERE kind = 1", [], |row| {
+                row.get(0)
+            })
+            .expect("file count");
+        assert_eq!(stored_files, 256);
+        assert_eq!(
+            stored_row(&connection, &root_path.join("files")).logical_bytes,
+            256 * 2_000
+        );
+    }
+
+    #[test]
+    fn parallel_store_workers_deduplicate_hardlinks_across_frontier_tasks() {
+        let tree = TempTree::new("stored-parallel-hardlinks");
+        let original = tree.file_with_size("a/one/two/original.bin", 2_000);
+        let alias = tree.0.join("b/one/two/alias.bin");
+        fs::create_dir_all(alias.parent().expect("alias parent")).expect("alias directory");
+        fs::hard_link(&original, &alias).expect("cross-task hard link");
+        let root_path = canonicalize_existing_path(&tree.0).expect("canonical root");
+        let opts = default_opts(root_path.clone());
+        let memory = quiet_scan(&opts);
+        let store_dir = tempdir().expect("store directory");
+        let store_path = store_dir.path().join("parallel-hardlinks.sqlite3");
+        let stored = run_scan_to_store(
+            &opts,
+            &AtomicBool::new(false),
+            &mut |_| {},
+            &store_path,
+            test_store_quota(),
+        )
+        .expect("stored scan");
+
+        assert_same_rollups(&memory.root, &stored.root);
+        assert_eq!(stored.root.logical_bytes, 2_000);
+        let connection = Connection::open(&store_path).expect("open store");
+        let original_row = stored_row(&connection, &root_path.join("a/one/two/original.bin"));
+        let alias_row = stored_row(&connection, &root_path.join("b/one/two/alias.bin"));
+        assert_ne!(original_row.duplicate_link, alias_row.duplicate_link);
+        assert_ne!(
+            original_row.counts_toward_unique,
+            alias_row.counts_toward_unique
+        );
+        assert_eq!(original_row.object_device, alias_row.object_device);
+        assert_eq!(original_row.object_inode, alias_row.object_inode);
+        assert_eq!(original_row.cleanup_bytes + alias_row.cleanup_bytes, 2_000);
+        let hardlink_identity_count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM hardlink_identities", [], |row| {
+                row.get(0)
+            })
+            .expect("hardlink identity count");
+        assert_eq!(hardlink_identity_count, 1);
+        let cleanup_bytes: i64 = connection
+            .query_row(
+                "SELECT COALESCE(SUM(cleanup_bytes), 0) FROM entries WHERE kind = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("file cleanup bytes");
+        assert_eq!(cleanup_bytes, 2_000);
+    }
+
+    #[test]
+    fn parallel_store_workers_share_one_global_entry_budget() {
+        let tree = TempTree::new("stored-parallel-budget");
+        for branch in ["a", "b"] {
+            for index in 0..8 {
+                tree.file_with_size(&format!("{branch}/one/two/file-{index}.bin"), 2_000);
+            }
+        }
+        let root_path = canonicalize_existing_path(&tree.0).expect("canonical root");
+        let mut opts = default_opts(root_path);
+        opts.max_entries = 8;
+        let store_dir = tempdir().expect("store directory");
+        let store_path = store_dir.path().join("parallel-budget.sqlite3");
+        let stored = run_scan_to_store(
+            &opts,
+            &AtomicBool::new(false),
+            &mut |_| {},
+            &store_path,
+            test_store_quota(),
+        )
+        .expect("bounded stored scan");
+
+        assert!(stored.cancelled);
+        assert_eq!(stored.entries_seen, 8);
+        let connection = Connection::open(&store_path).expect("open store");
+        assert_eq!(store_meta(&connection, "status"), b"cancelled");
+        assert_eq!(store_meta(&connection, "complete"), vec![0]);
+    }
+
+    #[test]
+    fn empty_parallel_tasks_do_not_consume_the_global_entry_budget() {
+        let tree = TempTree::new("stored-parallel-empty-budget");
+        tree.dir("a/one/two");
+        tree.dir("b/one/two");
+        let root_path = canonicalize_existing_path(&tree.0).expect("canonical root");
+        let mut opts = default_opts(root_path);
+        opts.max_entries = 6;
+        let store_dir = tempdir().expect("store directory");
+        let store_path = store_dir.path().join("parallel-empty-budget.sqlite3");
+        let stored = run_scan_to_store(
+            &opts,
+            &AtomicBool::new(false),
+            &mut |_| {},
+            &store_path,
+            test_store_quota(),
+        )
+        .expect("bounded stored scan");
+
+        assert!(!stored.cancelled);
+        assert_eq!(stored.entries_seen, 6);
+        let connection = Connection::open(&store_path).expect("open store");
+        assert_eq!(store_meta(&connection, "status"), b"complete");
+        assert_eq!(store_meta(&connection, "complete"), vec![1]);
+    }
+
+    #[test]
+    #[ignore = "creates 20,000 files to provide a low-memory scan receipt"]
+    fn large_flat_stored_scan_returns_a_constant_size_result() {
+        let entries = std::env::var("PANGKAS_SCAN_STRESS_ENTRIES")
+            .map(|value| value.parse::<u64>().expect("positive stress entry count"))
+            .unwrap_or(20_000);
+        let tree = TempTree::new("stored-large-flat");
+        let root_path = canonicalize_existing_path(&tree.0).expect("canonical root");
+        for index in 0..entries {
+            tree.file_with_size(&format!("file-{index:05}.bin"), 1);
+        }
+
+        let mut opts = default_opts(root_path.clone());
+        opts.large_bytes = 1;
+        let store_dir = tempdir().expect("store directory");
+        let store_path = store_dir.path().join("large-flat.sqlite3");
+        let scan_started = Instant::now();
+        let result = run_scan_to_store(
+            &opts,
+            &AtomicBool::new(false),
+            &mut |_| {},
+            &store_path,
+            StoreQuota {
+                budget_bytes: 128 * 1024 * 1024,
+                protected_reserve_bytes: 0,
+            },
+        )
+        .expect("stored scan");
+        let total_scan_ms = scan_started.elapsed().as_millis();
+
+        let store_bytes = fs::metadata(&store_path).expect("store metadata").len();
+        eprintln!(
+            "stored scan receipt: {} entries in {} ms engine time and {} ms wall time, {} store bytes",
+            result.entries_seen, result.duration_ms, total_scan_ms, store_bytes
+        );
+
+        assert_eq!(result.entries_seen, entries);
+        assert!(result.root.children.is_empty());
+        assert!(result.authorization_items.is_empty());
+        assert_eq!(result.root.notable_files, entries);
+
+        let connection = Connection::open(&store_path).expect("open store");
+        let stored_files: i64 = connection
+            .query_row("SELECT COUNT(*) FROM entries WHERE kind = 1", [], |row| {
+                row.get(0)
+            })
+            .expect("file count");
+        assert_eq!(stored_files, i64::try_from(entries).expect("entry count"));
+    }
+
+    #[test]
+    fn cancelled_stored_scan_is_partial_and_revokes_authority() {
+        let tree = TempTree::new("stored-cancel");
+        let root_path = canonicalize_existing_path(&tree.0).expect("canonical root");
+        for index in 0..32 {
+            tree.file_with_size(&format!("file-{index:02}.bin"), 2_000);
+        }
+        let opts = default_opts(root_path.clone());
+        let cancel = AtomicBool::new(true);
+        let store_dir = tempdir().expect("store directory");
+        let store_path = store_dir.path().join("cancelled.sqlite3");
+        let result =
+            run_scan_to_store(&opts, &cancel, &mut |_| {}, &store_path, test_store_quota())
+                .expect("cancelled scan is a result");
+
+        assert!(result.cancelled);
+        assert!(result.root.children.is_empty());
+        assert!(result.authorization_items.is_empty());
+
+        let connection = Connection::open(&store_path).expect("open store");
+        assert_eq!(store_meta(&connection, "complete"), vec![0]);
+        assert_eq!(store_meta(&connection, "status"), b"cancelled");
+        let authorized: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM entries WHERE deletion_authorized = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("authorization count");
+        assert_eq!(authorized, 0);
+        assert!(!stored_row(&connection, &root_path).deletion_authorized);
+    }
+
+    #[test]
+    fn quota_failure_leaves_a_failed_non_authorizing_store() {
+        let tree = TempTree::new("stored-quota");
+        tree.file_with_size("large.bin", 2_000);
+        let store_dir = tempdir().expect("store directory");
+        let store_path = store_dir.path().join("quota.sqlite3");
+        let result = run_scan_to_store(
+            &default_opts(tree.0.clone()),
+            &AtomicBool::new(false),
+            &mut |_| {},
+            &store_path,
+            StoreQuota {
+                budget_bytes: 1,
+                protected_reserve_bytes: 0,
+            },
+        );
+
+        assert!(matches!(result, Err(ScanError::Store { .. })));
+        let connection = Connection::open(&store_path).expect("open failed store");
+        assert_eq!(store_meta(&connection, "complete"), vec![0]);
+        assert_eq!(store_meta(&connection, "status"), b"failed");
+        let authorized: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM entries WHERE deletion_authorized = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("authorization count");
+        assert_eq!(authorized, 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn stored_scan_matches_memory_policy_gaps() {
+        let tree = TempTree::new("stored-policy");
+        let root_path = canonicalize_existing_path(&tree.0).expect("canonical root");
+        tree.file_with_size("visible.txt", 2_000);
+        tree.file_with_size("Library/CloudStorage/remote.dat", 2_000);
+        let mut opts = default_opts(root_path.clone());
+        opts.home_path = root_path.to_string_lossy().into_owned();
+        let memory = quiet_scan(&opts);
+        let store_dir = tempdir().expect("store directory");
+        let store_path = store_dir.path().join("policy.sqlite3");
+        let stored = run_scan_to_store(
+            &opts,
+            &AtomicBool::new(false),
+            &mut |_| {},
+            &store_path,
+            test_store_quota(),
+        )
+        .expect("stored scan");
+
+        assert_same_rollups(&memory.root, &stored.root);
+        assert_eq!(memory.gaps, stored.gaps);
+        assert_eq!(memory.policy_skips, 1);
+        assert_eq!(stored.policy_skips, 1);
+
+        let connection = Connection::open(&store_path).expect("open store");
+        assert_eq!(store_meta(&connection, "complete"), vec![1]);
+        assert_eq!(store_meta(&connection, "status"), b"complete");
+        let gap_count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM gaps WHERE status = 2", [], |row| {
+                row.get(0)
+            })
+            .expect("gap count");
+        assert_eq!(gap_count, 1);
+        let snapshot = results::ScanResultStore::open(&store_path)
+            .expect("open result store")
+            .initial("policy-scan")
+            .expect("prepare result snapshot");
+        assert_eq!(snapshot.policy_skips, 1);
+        assert_eq!(snapshot.unknown_gap_total, 1);
+        let visible = stored_row(&connection, &root_path.join("visible.txt"));
+        assert!(visible.visible);
+        assert!(visible.deletion_authorized);
+        let library = stored_row(&connection, &root_path.join("Library"));
+        assert!(library.visible);
+        assert!(!library.directory_complete);
+        assert!(!library.deletion_authorized);
+        assert!(!stored_row(&connection, &root_path).deletion_authorized);
+        let excluded_count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM entries WHERE path LIKE ?1",
+                ["%/CloudStorage/%".to_string()],
+                |row| row.get(0),
+            )
+            .expect("excluded entry count");
+        assert_eq!(excluded_count, 0);
+    }
+
+    // ---- property test: generated trees vs naive reference totals ----
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(32))]
+
+        #[test]
+        fn random_trees_match_naive_reference_totals(
+            files in prop::collection::vec(
+                (1usize..1_500usize, -10i64..190),
+                0..24,
+            ),
+        ) {
+            let tree = TempTree::new("prop");
+            let mut expected_total: u64 = 0;
+            let mut expected_notable: u64 = 0;
+            let mut expected_folded: u64 = 0;
+
+            for (index, (size, age_days)) in files.iter().enumerate() {
+                let rel = format!("d{}/f{index}.bin", index % 3);
+                tree.file_with_size(&rel, *size);
+                tree.set_age_days(&rel, *age_days);
+                expected_total += *size as u64;
+                let notable = (*size as u64) >= LARGE_BYTES
+                    || (*age_days * DAY) >= STALE_SECS as i64;
+                if notable {
+                    expected_notable += 1;
+                } else {
+                    expected_folded += 1;
+                }
+            }
+
+            let result = quiet_scan(&default_opts(tree.0.clone()));
+            assert_eq!(
+                result.root.logical_bytes,
+                expected_total,
+                "totals diverge from naive reference"
+            );
+            assert_eq!(result.root.notable_files, expected_notable);
+            assert_eq!(result.root.folded_files, expected_folded);
+        }
+    }
+}
+
+/// Regression for BOTH user reports ("stuck forever", "cancel didn't work")
+/// verified against the REAL root volume: a hard entry limit forces
+/// termination in seconds, and the result is marked cancelled.
+#[cfg(all(test, unix))]
+mod whole_volume_limit_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "walks the real root volume; finishes in seconds"]
+    fn whole_volume_limit_terminates() {
+        let target = PathBuf::from("/");
+        if !target.is_dir() {
+            return;
+        }
+        let opts = ScanOptions {
+            target,
+            stale_secs: 90 * 86_400,
+            large_bytes: 100 * 1024 * 1024,
+            preserve_prefixes: Vec::new(),
+            home_path: std::env::var("HOME").unwrap_or_default(),
+            now_epoch_secs: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64,
+            max_entries: 20_000,
+        };
+        let cancel = AtomicBool::new(false);
+
+        let outcome = run_scan(&opts, &cancel, &mut |_| {}).expect("root is listable");
+
+        assert!(
+            outcome.cancelled,
+            "entry limit must mark the result cancelled"
+        );
+        assert!(
+            outcome.entries_seen >= 20_000,
+            "limit reached before stop: {} entries",
+            outcome.entries_seen
+        );
+    }
+}

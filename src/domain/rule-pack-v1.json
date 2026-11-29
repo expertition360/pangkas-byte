@@ -1,0 +1,156 @@
+{
+  "version": 1,
+  "promotionThreshold": 70,
+  "signalWeights": {
+    "categoryMatch": 50,
+    "locationCache": 25,
+    "locationUserContent": 25,
+    "ageSaturating": 20,
+    "extensionFamily": 20,
+    "sizeBoostInCache": 10
+  },
+  "categories": [
+    {
+      "id": "npm-cache",
+      "label": "npm cache",
+      "rating": "safe",
+      "costLine": "npm re-downloads packages on demand; installed projects are untouched.",
+      "ownerProcessNames": [],
+      "homeRelativePaths": [".npm"]
+    },
+    {
+      "id": "pip-cache",
+      "label": "pip cache",
+      "rating": "safe",
+      "costLine": "pip rebuilds and re-downloads wheels on demand.",
+      "ownerProcessNames": [],
+      "homeRelativePaths": [
+        "Library/Caches/pip",
+        ".cache/pip",
+        "AppData/Local/pip/Cache"
+      ]
+    },
+    {
+      "id": "uv-cache",
+      "label": "uv cache",
+      "rating": "safe",
+      "costLine": "uv re-downloads or rebuilds packages on demand.",
+      "ownerProcessNames": [],
+      "homeRelativePaths": [
+        "Library/Caches/uv",
+        ".cache/uv",
+        "AppData/Local/uv/cache"
+      ]
+    },
+    {
+      "id": "xcode-derived-data",
+      "label": "Xcode DerivedData",
+      "rating": "safe",
+      "costLine": "Xcode rebuilds indexes, intermediates and products on the next build.",
+      "ownerProcessNames": ["Xcode"],
+      "homeRelativePaths": ["Library/Developer/Xcode/DerivedData"]
+    },
+    {
+      "id": "browser-chromium-cache",
+      "label": "Chromium browser cache",
+      "rating": "safe",
+      "costLine": "Pages and media re-download; sign-ins are untouched in cache-only folders.",
+      "ownerProcessNames": [
+        "Google Chrome",
+        "Chromium",
+        "Microsoft Edge",
+        "chrome",
+        "chrome.exe",
+        "chromium",
+        "chromium-browser",
+        "msedge",
+        "msedge.exe"
+      ],
+      "homeRelativePaths": [
+        "Library/Caches/Google/Chrome",
+        ".cache/google-chrome",
+        "AppData/Local/Google/Chrome/User Data/Default/Cache",
+        "AppData/Local/Google/Chrome/User Data/Default/Code Cache",
+        "AppData/Local/Google/Chrome/User Data/Default/GPUCache",
+        "AppData/Local/Google/Chrome/User Data/GrShaderCache",
+        "AppData/Local/Google/Chrome/User Data/ShaderCache"
+      ]
+    },
+    {
+      "id": "thumbnail-caches",
+      "label": "Thumbnail caches",
+      "rating": "safe",
+      "costLine": "Your file manager rebuilds previews when needed.",
+      "ownerProcessNames": ["Finder", "explorer.exe"],
+      "homeRelativePaths": [
+        "Library/QuickLook",
+        ".cache/thumbnails",
+        "AppData/Local/Microsoft/Windows/Explorer"
+      ]
+    },
+    {
+      "id": "crash-reports",
+      "label": "Crash and diagnostic reports",
+      "rating": "caution",
+      "costLine": "Old crash reports are gone forever once deleted.",
+      "ownerProcessNames": [],
+      "homeRelativePaths": [
+        "Library/Logs/DiagnosticReports",
+        "var/lib/systemd/coredump",
+        "AppData/Local/CrashDumps"
+      ]
+    },
+    {
+      "id": "ios-simulators",
+      "label": "iOS simulator devices",
+      "rating": "risky",
+      "costLine": "Deleting a simulator destroys its apps and state permanently.",
+      "ownerProcessNames": ["Simulator"],
+      "homeRelativePaths": ["Library/Developer/CoreSimulator/Devices"]
+    }
+  ],
+  "protectedHomeRelative": [
+    "Documents",
+    "Desktop",
+    "Pictures",
+    "Music",
+    "Movies",
+    "Library/Application Support",
+    "Library/Mail",
+    "Library/Messages"
+  ],
+  "protectedSystemAbsolute": [
+    "/System",
+    "/Library",
+    "/Applications",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/etc",
+    "/private/etc",
+    "/private/var/db",
+    "/private/var/root",
+    "/var/db",
+    "/var/root",
+    "/var/lib",
+    "/lib",
+    "/lib64",
+    "/boot",
+    "/dev",
+    "/proc",
+    "/sys",
+    "/Windows",
+    "/Program Files",
+    "/Program Files (x86)"
+  ],
+  "cloudSyncPrefixes": [
+    "Library/CloudStorage",
+    "Library/Mobile Documents",
+    "Dropbox",
+    "Google Drive",
+    "GoogleDrive",
+    "OneDrive",
+    "iCloud Drive"
+  ],
+  "extensionFamilies": ["tmp", "temp", "cache", "log", "bak", "old", "part"]
+}
