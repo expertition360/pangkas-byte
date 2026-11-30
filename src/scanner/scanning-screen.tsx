@@ -30,6 +30,7 @@ export function ScanningScreen(props: {
 }) {
   const [elapsedSeconds, setElapsedSeconds] = useState(0)
   const walking = props.progress.phase === 'walking'
+  const cancellable = walking || props.progress.phase === 'finalizing'
   const processedItems = props.progress.processedItems
   const totalItems = props.progress.totalItems
   const hasDeterminateIndexing =
@@ -148,12 +149,12 @@ export function ScanningScreen(props: {
             <button
               type="button"
               className="pb-btn"
-              disabled={props.cancelRequested || !walking}
+              disabled={props.cancelRequested || !cancellable}
               onClick={props.onCancel}
             >
               {props.cancelRequested
                 ? 'Stopping…'
-                : walking
+                : cancellable
                   ? 'Cancel and keep partial results'
                   : 'File walk complete'}
             </button>

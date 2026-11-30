@@ -20,3 +20,6 @@ Scenario: prefetched Explorer branches stay warm without blocking browsing
   And the focused details of an included child offer the parent deselect action
   When they open the same Explorer on a coarse pointer
   Then Explorer rows render at the coarse-pointer height
+  When they open the same Explorer on a constrained low-end device
+  Then the initial warmup stays strictly minimal without speculative page churn
+  And keyboard navigation and folder expansion remain responsive without blocking the application or causing horizontal page overflow

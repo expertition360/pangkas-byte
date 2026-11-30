@@ -69,12 +69,14 @@ import {
 } from './explorer-tree'
 import { formatBytes } from './format-bytes'
 import { PickScreen, ScanErrorScreen } from './pick-screen'
+import { resolveRefreshedScanSource } from './refresh-source'
 import { ReportScreen } from './report-screen'
 import { ResultsScreen } from './results-screen'
 import { ReviewScreen } from './review-screen'
 import type {
   Filter,
   Phase,
+  RefreshMode,
   RefreshState,
   ResultMetadata,
   ReviewSummary,
@@ -225,6 +227,7 @@ export function ScannerPage() {
   >('idle')
   const [selectionNotice, setSelectionNotice] = useState<string | null>(null)
   const [refreshState, setRefreshState] = useState<RefreshState>('idle')
+  const [refreshMode, setRefreshMode] = useState<RefreshMode>('full')
   const [refreshError, setRefreshError] = useState<string | null>(null)
   const [cancelRequested, setCancelRequested] = useState(false)
   const [treemapPending, setTreemapPending] = useState(false)
@@ -579,8 +582,10 @@ export function ScannerPage() {
     selectionPendingRef.current = false
     setSelectionNotice(null)
     setRefreshState('idle')
+    setRefreshMode('full')
     setRefreshError(null)
     scanStartedRef.current = true
+    scanAbortRef.current?.abort()
     const scanController = new AbortController()
     scanAbortRef.current = scanController
     setScanError(null)
@@ -760,7 +765,11 @@ export function ScannerPage() {
     setBatchError(null)
     setSelectionNotice(null)
     setRefreshState('idle')
+    setRefreshMode('full')
     setRefreshError(null)
+    scanAbortRef.current?.abort()
+    scanAbortRef.current = null
+    scanStartedRef.current = false
     setPermanentConfirmed(false)
     setTreePending(false)
     setTreemapPending(false)
@@ -1887,8 +1896,23 @@ export function ScannerPage() {
       setTreeRevealFocus(false)
       setSelectionVersion(0)
       setRefreshState('pending')
+      setRefreshMode(
+        preferIncremental && gateway.refreshAfterMutation !== undefined
+          ? 'incremental'
+          : 'full',
+      )
       setRefreshError(null)
       const targetPath = activeTargetPath(selectedTarget, target, info)
+      setProgress({
+        entriesSeen: 0,
+        bytesSeen: 0,
+        currentDir: targetPath,
+        phase: 'walking',
+      })
+      const isCancelled = () =>
+        componentDisposedRef.current ||
+        controller.signal.aborted ||
+        requestId !== refreshRequestRef.current
       try {
         const scanRequest = {
           target: targetPath,
@@ -1896,22 +1920,26 @@ export function ScannerPage() {
           largeMb: settings.largeMb,
           retainAllFiles: selectedTarget === 'folder',
         }
-        const incrementalSource =
-          preferIncremental && gateway.refreshAfterMutation !== undefined
-            ? await gateway.refreshAfterMutation(scanRequest).catch(() => null)
-            : null
-        const source =
-          incrementalSource ??
-          (await gateway.scan(scanRequest, (snapshot) => {
-            if (!controller.signal.aborted && !componentDisposedRef.current) {
-              setProgress(snapshot)
-            }
-          }))
+        const resolved = await resolveRefreshedScanSource({
+          gateway,
+          request: scanRequest,
+          preferIncremental,
+          isCancelled,
+          onModeChange: (mode) => {
+            if (!isCancelled()) setRefreshMode(mode)
+          },
+          onProgress: (snapshot) => {
+            if (!isCancelled()) setProgress(snapshot)
+          },
+        })
+        if (resolved === null || isCancelled()) {
+          return
+        }
         const created = await createResultSession(
-          source,
+          resolved.source,
           settings,
           (activity) => {
-            if (controller.signal.aborted || componentDisposedRef.current) {
+            if (isCancelled()) {
               return
             }
             setProgress((current) => ({
@@ -1923,11 +1951,7 @@ export function ScannerPage() {
           },
           controller.signal,
         )
-        if (
-          componentDisposedRef.current ||
-          controller.signal.aborted ||
-          requestId !== refreshRequestRef.current
-        ) {
+        if (isCancelled()) {
           created.session.dispose()
           return
         }
@@ -2181,7 +2205,10 @@ export function ScannerPage() {
         setPermanentConfirmed(false)
         closeReceipt()
         setPhase('report')
-        void refreshResults(false, moved > 0 && !incomplete)
+        void refreshResults(
+          false,
+          moved > 0 && !incomplete && failureCount === 0,
+        )
       } catch (error) {
         const message =
           error instanceof Error ? error.message : 'The cleanup failed.'
@@ -2432,31 +2459,39 @@ export function ScannerPage() {
   const refreshActivity = useMemo(
     () =>
       refreshState === 'pending'
-        ? {
-            key: 'refresh',
-            label: 'Refreshing scan results',
-            detail:
-              progress.phase === 'walking'
-                ? 'Rechecking the full target after the cleanup.'
-                : 'Indexing refreshed results for Explorer.',
-            stats: [
-              {
-                label: 'Entries seen',
-                value: progress.entriesSeen.toLocaleString(),
-              },
-              {
-                label: 'Counted so far',
-                value: formatBytes(progress.bytesSeen),
-              },
-            ],
-            currentPath: progress.currentDir,
-          }
+        ? refreshMode === 'incremental'
+          ? {
+              key: 'refresh',
+              label: 'Updating scan results',
+              detail: 'Refreshing changed folders after cleanup.',
+              currentPath: progress.currentDir,
+            }
+          : {
+              key: 'refresh',
+              label: 'Refreshing scan results',
+              detail:
+                progress.phase === 'walking'
+                  ? 'Rechecking the full target after the cleanup.'
+                  : 'Indexing refreshed results for Explorer.',
+              stats: [
+                {
+                  label: 'Entries seen',
+                  value: progress.entriesSeen.toLocaleString(),
+                },
+                {
+                  label: 'Counted so far',
+                  value: formatBytes(progress.bytesSeen),
+                },
+              ],
+              currentPath: progress.currentDir,
+            }
         : null,
     [
       progress.bytesSeen,
       progress.currentDir,
       progress.entriesSeen,
       progress.phase,
+      refreshMode,
       refreshState,
     ],
   )
@@ -2622,6 +2657,7 @@ export function ScannerPage() {
           onRestore={() => void restoreLast()}
           onRetryFailed={() => void runBatch(report.mode, undefined, true)}
           refreshState={refreshState}
+          refreshMode={refreshMode}
           refreshError={refreshError}
           onRetryRefresh={() => void refreshResults()}
           onViewResults={() => setPhase('results')}

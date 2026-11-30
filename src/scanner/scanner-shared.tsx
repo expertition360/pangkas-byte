@@ -6,6 +6,7 @@ export type Phase =
 export type Filter = ResultFilter
 export type Preset = 'quick' | 'standard' | 'deep'
 export type RefreshState = 'idle' | 'pending' | 'ready' | 'partial' | 'error'
+export type RefreshMode = 'incremental' | 'full'
 
 export type ResultMetadata = Pick<
   ResultReadySnapshot,
