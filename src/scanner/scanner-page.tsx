@@ -1898,9 +1898,7 @@ export function ScannerPage() {
         }
         const incrementalSource =
           preferIncremental && gateway.refreshAfterMutation !== undefined
-            ? await gateway
-                .refreshAfterMutation(scanRequest)
-                .catch(() => null)
+            ? await gateway.refreshAfterMutation(scanRequest).catch(() => null)
             : null
         const source =
           incrementalSource ??

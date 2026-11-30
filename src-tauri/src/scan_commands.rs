@@ -590,10 +590,7 @@ pub async fn start_scan(
         .map_err(|error| error.to_string())??;
 
     let scan_id = uuid::Uuid::new_v4().simple().to_string();
-    let session = StoredScan::new(
-        scan_id.clone(),
-        scans_dir.join(format!("{scan_id}.sqlite")),
-    );
+    let session = StoredScan::new(scan_id.clone(), scans_dir.join(format!("{scan_id}.sqlite")));
     let flag = registry.begin();
     let emit_app = app.clone();
     let thread_flag = flag.clone();

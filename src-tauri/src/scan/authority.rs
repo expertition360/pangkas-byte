@@ -116,9 +116,10 @@ impl ScanAuthorization {
             }),
             AuthorizationSource::Store(store_path) => {
                 let connection = open_read_only(store_path)?;
-                let platform = String::from_utf8(read_meta(&connection, "platform")?).map_err(
-                    |error| format!("scan store platform metadata is not valid UTF-8: {error}"),
-                )?;
+                let platform =
+                    String::from_utf8(read_meta(&connection, "platform")?).map_err(|error| {
+                        format!("scan store platform metadata is not valid UTF-8: {error}")
+                    })?;
                 Ok(AuthorizationSession {
                     authority: self,
                     backend: SessionBackend::Store {
@@ -653,8 +654,8 @@ fn validate_store_item_tree_inner(
         ));
     }
 
-    let (stored, root_dir_id) =
-        load_store_item_with_dir_id(connection, &selected.path, platform)?.ok_or_else(|| {
+    let (stored, root_dir_id) = load_store_item_with_dir_id(connection, &selected.path, platform)?
+        .ok_or_else(|| {
             format!(
                 "path is not authorized by the scan store: {:?}",
                 selected.path
