@@ -1,0 +1,73 @@
+[package]
+name = "pangkas-byte"
+version = "0.1.0"
+description = "Pangkas Byte local disk analyzer and safe cleanup desktop application"
+authors = ["Pangkas Byte Contributors"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/expertition360/pangkas-byte"
+homepage = "https://github.com/expertition360/pangkas-byte"
+readme = "../README.md"
+rust-version = "1.90"
+edition = "2021"
+
+[lib]
+name = "pangkas_byte_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+bincode = "1.3.3"
+dunce = "1"
+fs2 = "0.4.3"
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "cache"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sysinfo = "0.40.4"
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2.8.4"
+trash = "5.4.0"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+base64 = "0.23.1"
+libc = "0.2.191"
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "NSArray",
+  "NSData",
+  "NSError",
+  "NSFileManager",
+  "NSPathUtilities",
+  "NSString",
+  "NSURL",
+] }
+
+[target.'cfg(windows)'.dependencies]
+base64 = "0.23.1"
+windows-sys = { version = "0.61.2", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+] }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+base64 = "0.23.1"
+
+[dev-dependencies]
+proptest = "1.12.0"
+# The query-scope regression tests count SQLite VM steps.
+rusqlite = { version = "0.43.0", default-features = false, features = [
+  "bundled",
+  "cache",
+  "hooks",
+] }
+tempfile = "3.27.0"
+
+# Whole-disk scans walk millions of entries; unoptimized debug builds are
+# 10–50× slower, making `desktop:dev` appear frozen. Opt-level 1 gives
+# near-release traversal speed while keeping fast compile times.
+[profile.dev]
+opt-level = 1

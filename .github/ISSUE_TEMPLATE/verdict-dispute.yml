@@ -1,0 +1,49 @@
+name: Verdict Dispute
+description: Report an item that was misclassified as Safe to clean or Review first.
+labels: ['rule-pack']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        If a rule marks personal or irreplaceable data as Safe to clean, please
+        report it privately on the Security tab instead of opening a public issue.
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - macOS
+        - Windows
+        - Linux
+    validations:
+      required: true
+  - type: input
+    id: path
+    attributes:
+      label: Path Pattern (Redact Personal Names)
+      placeholder: '/Users/<user>/Library/Caches/...'
+    validations:
+      required: true
+  - type: dropdown
+    id: current_verdict
+    attributes:
+      label: Current Verdict
+      options:
+        - Safe to clean
+        - Review first
+    validations:
+      required: true
+  - type: textarea
+    id: receipt
+    attributes:
+      label: Item Receipt Details
+      description: Paste the verdict, category, score, signals, and vetoes from the Item receipt dialog.
+    validations:
+      required: true
+  - type: textarea
+    id: rationale
+    attributes:
+      label: Why This Verdict Should Change
+      description: Include official documentation links showing whether the path regenerates safely or stores user data.
+    validations:
+      required: true

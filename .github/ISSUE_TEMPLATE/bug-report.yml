@@ -1,0 +1,50 @@
+name: Bug Report
+description: Report a crash, scanning bug, UI issue, or restore failure.
+labels: ['bug']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please redact personal usernames or sensitive file paths before submitting.
+        For security vulnerabilities or dangerous Safe-to-clean rules, use Private
+        Vulnerability Reporting on the Security tab instead.
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Windows
+        - Linux
+        - Web Preview
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Pangkas Byte Version
+      placeholder: '0.1.0'
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Choose target ...
+        2. Run scan ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Behavior
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Logs or Error Messages (Redacted)
+      render: text

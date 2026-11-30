@@ -1,0 +1,81 @@
+{
+  "name": "pangkas-byte",
+  "version": "0.1.0",
+  "description": "Local-only desktop disk analyzer and safe cleanup utility for macOS, Linux, and Windows.",
+  "license": "MIT OR Apache-2.0",
+  "homepage": "https://github.com/expertition360/pangkas-byte",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/expertition360/pangkas-byte.git"
+  },
+  "bugs": {
+    "url": "https://github.com/expertition360/pangkas-byte/issues"
+  },
+  "private": true,
+  "type": "module",
+  "packageManager": "bun@1.3.14",
+  "workspaces": [
+    "docs"
+  ],
+  "scripts": {
+    "dev": "vite dev --port 3000",
+    "build": "vite build",
+    "build:desktop-assets": "bun scripts/build-desktop-assets.ts",
+    "start": "bun .output/server/index.mjs",
+    "preview": "vite preview",
+    "generate-routes": "tsr generate",
+    "typecheck": "node node_modules/@typescript/native/bin/tsc --noEmit",
+    "check": "prettier --check . && bun run typecheck",
+    "lint": "oxlint src tests scripts vite.config.ts vitest.config.ts --deny-warnings",
+    "format": "prettier --write . && bun run lint --fix",
+    "test": "vitest run",
+    "test:e2e": "bun scripts/run-e2e.ts",
+    "test:e2e:dev": "bun scripts/run-e2e.ts --dev",
+    "desktop": "tauri",
+    "desktop:dev": "tauri dev --release",
+    "desktop:dev:debug": "tauri dev",
+    "desktop:build": "tauri build",
+    "docs:dev": "bun --cwd docs dev",
+    "docs:build": "bun --cwd docs build",
+    "docs:typecheck": "bun --cwd docs typecheck",
+    "docs:preview": "bun --cwd docs preview",
+    "verify": "bun run check && bun run lint && bun run test && bun run build && bun run build:desktop-assets && bun run docs:build",
+    "verify:rust": "cargo fmt --manifest-path src-tauri/Cargo.toml --check && cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings && cargo test --manifest-path src-tauri/Cargo.toml",
+    "verify:all": "bun run verify && bun run verify:rust && bun run test:e2e"
+  },
+  "dependencies": {
+    "@effect/platform-bun": "4.1.7",
+    "@phosphor-icons/react": "^2.1.10",
+    "@tanstack/react-router": "1.170.46",
+    "@tanstack/react-start": "1.170.0",
+    "@tauri-apps/api": "2.12.5",
+    "@tauri-apps/plugin-dialog": "^2.8.4",
+    "effect": "4.1.7",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@effect/vitest": "4.1.7",
+    "@playwright/test": "1.65.1",
+    "@tanstack/router-cli": "1.168.1",
+    "@tauri-apps/cli": "2.12.6",
+    "@types/node": "^24.19.4",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@typescript/native": "npm:typescript@7.0.2",
+    "@vitejs/plugin-react": "6.3.0",
+    "jsdom": "^31.0.1",
+    "nitro": "3.0.261103-rc",
+    "oxlint": "1.95.0",
+    "prettier": "3.10.1",
+    "typescript": "7.0.2",
+    "vite": "8.4.0",
+    "vitest": "5.1.2"
+  },
+  "overrides": {
+    "fast-uri": ">=3.1.9",
+    "js-yaml": ">=4.3.2",
+    "postcss-selector-parser": ">=6.1.5",
+    "source-map-js": ">=1.2.4"
+  }
+}
