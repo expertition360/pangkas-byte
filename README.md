@@ -73,58 +73,20 @@ use stays independent of filesystem size.
 
 ```mermaid
 flowchart TD
-    subgraph setup["1. Scan Setup"]
-        target["Target Path and Settings (large_bytes, stale_secs)"]
-        hw["Hardware Profile (CPU Cores, RAM, Storage Kind)"]
-        env["Runtime Classifier Config (Env Overrides + Live Running Owners)"]
-        mounts["OS Mount Table and Policy Exclusions"]
-    end
+    setup["1. Scan Setup (Hardware Profile, Mounts, Env, Live Owners)"]
+    walk["2. Parallel Walker (Frontier, Work Stealing, OS Bulk Readers)"]
+    fold["3. Fold and Classify (Hardlink Dedup, DFS State, Notability)"]
+    store["4. SQLite Scan Store (Batched Writer, Normalized Rows, Indexes)"]
+    ui["5. Workbench UI and Cleanup (Read Pool, Charts, Verified Trash)"]
+    refresh{"6. Refresh <= 256 Unambiguous Paths?"}
 
-    subgraph walk["2. Parallel Walking and Folding (Rust)"]
-        frontier["Shallow Frontier Expansion (Depth <= 3)"]
-        pool["Adaptive Worker Pool + Work Stealing (Split Depth <= 12)"]
-        bulk["OS Bulk Directory Reader (getattrlistbulk / FileIdExtdDirectoryInfo / read_dir)"]
-        dedup["Hardlink Coordinator (131,072 In-Memory Cap -> SQLite Spill)"]
-        fold["DFS State Inheritance + Notability Folding + Inline Classification"]
-    end
-
-    subgraph store["3. Disk-Backed Scan Store (SQLite)"]
-        chan["Bounded Channel (Batched Entries)"]
-        writer["Single SQLite Writer Thread (16 KiB Pages, Disk Quota Guard)"]
-        tables["Normalized entries Table + subtree_mask + gaps + hardlinks"]
-        indexes["Post-Ingest Mandatory and Cancellable Optional Indexes"]
-    end
-
-    subgraph query["4. Queries, Safe Cleanup, and Refresh"]
-        readpool["Read-Only Connection Pool (Explorer, Rings, Treemap, Review)"]
-        ui["Desktop Workbench UI (Adaptive Prewarming)"]
-        cleanup["Authorized Cleanup Engine (Metadata Verification + Trash Manifest)"]
-        refresh["Incremental Subtree Refresh (<= 256 Paths) or Full Rescan Fallback"]
-    end
-
-    target --> frontier
-    hw --> pool
-    hw --> writer
-    hw --> readpool
-    env --> fold
-    mounts --> frontier
-    mounts --> pool
-
-    frontier --> pool
-    pool --> bulk
-    bulk --> dedup
-    dedup --> fold
-    fold --> chan
-    chan --> writer
-    writer --> tables
-    tables --> indexes
-
-    indexes --> readpool
-    readpool --> ui
-    ui --> cleanup
-    cleanup --> refresh
-    refresh -->|"Atomic WAL Transaction"| tables
-    refresh -->|"Ambiguous Change"| frontier
+    setup --> walk
+    walk --> fold
+    fold --> store
+    store --> ui
+    ui --> refresh
+    refresh -->|"Yes: Atomic WAL Update"| store
+    refresh -->|"No: Full Rescan"| walk
 ```
 
 ### Scanning Pipeline and Hardware Adaptation
@@ -226,67 +188,27 @@ dispose"**:
 
 ```mermaid
 flowchart TD
-    input["Observed Entry (Path, Logical Bytes, Mtime, DirClassContext)"]
-    pack["Embedded Rule Pack (rule-pack-v1.json, 21 Categories) + Env Overrides"]
-
-    subgraph signals["Additive Score Signals (Promotion Threshold = 70)"]
-        s1["Category Match: +50 (Safe or Caution only)"]
-        s2["Location: +25 Temp/Cache, -25 User Content"]
-        s3["File Age: 0 to +20 (Linear Saturation at 30 Days)"]
-        s4["Extension Family in Cache/Temp: +20 (.tmp, .temp, .cache, .log, .bak, .old, .part)"]
-        s5["Size Boost in Cache/Temp: 0 to +10 (Scaled to large_bytes)"]
-        sum["Total Score"]
-    end
-
-    subgraph vetoes["Hard Veto Gates (Always Force Review First)"]
-        v1["Caution or Risky Category Rating"]
-        v2["Protected System, Personal, Profile, or Cloud-Sync Path"]
-        v3["Parent-Directory Traversal (..)"]
-        v4["Live Owning Process Running at Scan Start"]
-    end
-
-    subgraph flags["Independent Discovery Flags"]
-        fl["Large (Bytes >= large_bytes, Default 100 MiB)"]
-        fs["Stale (Age >= stale_secs, Default 90 Days)"]
-    end
-
+    entry["Observed Entry (Path, Size, Mtime, DirClassContext)"]
+    pack["Rule Pack (rule-pack-v1.json, 21 Categories + Env Overrides)"]
+    score["5 Additive Signals (Category, Location, Age, Ext, Size)"]
+    veto["Hard Vetoes (Protected, Cloud-Sync, Traversal, Rating, Live Owner)"]
+    flags["Independent Flags (Large >= 100 MiB, Stale >= 90 Days)"]
     gate{"Score >= 70 and Zero Vetoes?"}
-    safe["Verdict: Safe to clean (Trash or Opt-In Permanent)"]
-    review["Verdict: Review first (Trash Only)"]
-    receipt["Receipt: Score + Signal Details + Veto Reasons + Cost Line + Flags"]
+    safe["Safe to clean (Trash or Opt-In Permanent)"]
+    review["Review first (Trash Only)"]
+    receipt["Item Receipt (Verdict, Points, Vetoes, Cost Line, Flags)"]
 
-    input --> pack
-    pack --> s1
-    pack --> s2
-    input --> s3
-    input --> s4
-    input --> s5
-    s1 --> sum
-    s2 --> sum
-    s3 --> sum
-    s4 --> sum
-    s5 --> sum
-
-    pack --> v1
-    pack --> v2
-    input --> v3
-    pack --> v4
-
-    input --> fl
-    input --> fs
-
-    sum --> gate
-    v1 --> gate
-    v2 --> gate
-    v3 --> gate
-    v4 --> gate
-
+    entry --> pack
+    pack --> score
+    pack --> veto
+    pack --> flags
+    score --> gate
+    veto --> gate
     gate -->|"Yes"| safe
     gate -->|"No"| review
     safe --> receipt
     review --> receipt
-    fl --> receipt
-    fs --> receipt
+    flags --> receipt
 ```
 
 - **21 built-in categories plus environment overrides**: The pack defines `12`
