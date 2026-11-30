@@ -241,10 +241,10 @@ fn retryable_group_items(
 }
 
 fn validate_retry_authority(
-    authority: &crate::scan::authority::ScanAuthorization,
+    session: &crate::scan::authority::AuthorizationSession<'_>,
     item: &BatchItem,
 ) -> Result<(), String> {
-    let authorized = authority.item(&item.path).ok_or_else(|| {
+    let authorized = session.item(&item.path).ok_or_else(|| {
         format!(
             "retry unavailable: the current scan does not authorize {:?}",
             item.path
@@ -256,7 +256,7 @@ fn validate_retry_authority(
             item.path
         ));
     }
-    authority
+    session
         .validate_item_tree(&authorized)
         .map_err(|error| format!("retry unavailable: current scan authority changed: {error}"))
 }
@@ -397,6 +397,48 @@ fn manifest_dir(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|error| format!("cannot resolve app-data dir: {error}"))
 }
 
+struct ChangedPathTracker {
+    paths: Vec<PathBuf>,
+    overflowed: bool,
+}
+
+impl ChangedPathTracker {
+    fn new() -> Self {
+        Self {
+            paths: Vec::new(),
+            overflowed: false,
+        }
+    }
+
+    fn observe_batch(&mut self, batch: &BatchReport) {
+        if batch.failure_count != batch.retryable_failures
+            || batch.succeeded_count != batch.succeeded.len()
+        {
+            self.overflowed = true;
+            return;
+        }
+        if self.overflowed {
+            return;
+        }
+        for item in &batch.succeeded {
+            if self.paths.len() >= crate::scan::refresh::MAX_INCREMENTAL_REFRESH_PATHS {
+                self.overflowed = true;
+                self.paths.clear();
+                return;
+            }
+            self.paths.push(item.path.clone());
+        }
+    }
+
+    fn publish(self, registry: &ScanRegistry, incomplete: bool) {
+        if self.overflowed || incomplete || self.paths.is_empty() {
+            registry.clear_changed_paths();
+        } else {
+            registry.record_changed_paths(self.paths);
+        }
+    }
+}
+
 /// Execute one all-or-nothing-authorized deletion batch.
 #[tauri::command]
 pub async fn execute_deletion_batch(
@@ -411,7 +453,7 @@ pub async fn execute_deletion_batch(
         let manifest = Manifest::open(&dir)?;
         let operation = manifest.operation()?;
         operation.prune_to_recent(MANIFEST_MAX_BATCHES)?;
-        let mut deleter = OsFileDeleter;
+        let mut deleter = OsFileDeleter::default();
         let result = execute_batch(
             request,
             &authority,
@@ -420,8 +462,11 @@ pub async fn execute_deletion_batch(
             &operation,
             &BackendRules::production()?,
         );
-        if result.is_ok() {
+        if let Ok(report) = &result {
             registry.invalidate_authority();
+            let mut tracker = ChangedPathTracker::new();
+            tracker.observe_batch(report);
+            tracker.publish(&registry, false);
         }
         let retention = operation.prune_to_recent(MANIFEST_MAX_BATCHES);
         finish_with_retention(result, retention)
@@ -449,7 +494,7 @@ pub async fn execute_selection_cleanup(
         let operation = manifest.operation()?;
         operation.prune_to_recent(MANIFEST_MAX_BATCHES)?;
         let rules = BackendRules::production()?;
-        let mut deleter = OsFileDeleter;
+        let mut deleter = OsFileDeleter::default();
         let group_id = uuid::Uuid::new_v4().simple().to_string();
         let mut report = SelectionCleanupReport {
             requested: 0,
@@ -471,6 +516,7 @@ pub async fn execute_selection_cleanup(
         // stream 100-item chunks in O(1) per chunk instead of re-normalizing
         // and re-sorting every batch.
         let mut first_batch = true;
+        let mut tracker = ChangedPathTracker::new();
         let stream_result = store.for_each_selection_review_batch(&request.selection, |review| {
             if first_batch {
                 first_batch = false;
@@ -537,6 +583,9 @@ pub async fn execute_selection_cleanup(
                 &rules,
                 &group_id,
             );
+            if let Ok(ref batch_report) = batch {
+                tracker.observe_batch(batch_report);
+            }
             if !merge_selection_batch_or_stop(&mut report, batch)? {
                 return Ok(false);
             }
@@ -551,6 +600,7 @@ pub async fn execute_selection_cleanup(
         }
         if report.processed > 0 {
             registry.invalidate_authority();
+            tracker.publish(&registry, report.incomplete);
         }
         let retention = operation.prune_to_recent_except(MANIFEST_MAX_BATCHES, Some(&group_id));
         finish_with_retention(Ok(report), retention)
@@ -583,12 +633,16 @@ pub async fn retry_selection_cleanup(
                 "retry unavailable: no retryable failures remain for this cleanup group".to_owned(),
             );
         }
+        let retry_session = authority
+            .open_session()
+            .map_err(|error| format!("retry unavailable: {error}"))?;
         for item in &items {
-            validate_retry_authority(&authority, item)?;
+            validate_retry_authority(&retry_session, item)?;
         }
+        drop(retry_session);
 
         let rules = BackendRules::production()?;
-        let mut deleter = OsFileDeleter;
+        let mut deleter = OsFileDeleter::default();
         let mut report = SelectionCleanupReport {
             requested: items.len(),
             processed: 0,
@@ -604,8 +658,9 @@ pub async fn retry_selection_cleanup(
              incomplete_reason: None,
              warning: None,
          };
+        let mut tracker = ChangedPathTracker::new();
         execute_retry_batches(&items, &mut report, |chunk| {
-            execute_batch_grouped(
+            let batch = execute_batch_grouped(
                 BatchRequest {
                     scan_id: request.scan_id.clone(),
                     mode,
@@ -617,10 +672,15 @@ pub async fn retry_selection_cleanup(
                 &operation,
                 &rules,
                 &request.group_id,
-            )
+            );
+            if let Ok(ref batch_report) = batch {
+                tracker.observe_batch(batch_report);
+            }
+            batch
         })
         .map_err(|error| format!("retry unavailable: {error}"))?;
         registry.invalidate_authority();
+        tracker.publish(&registry, report.incomplete);
         if let Err(error) = operation.list().and_then(|records| {
             reconcile_retry_report(&mut report, &records, &request.group_id)
         }) {
@@ -656,8 +716,11 @@ pub async fn restore_last_cleanup(app: AppHandle) -> Result<BatchReport, String>
                 .rev()
                 .map(|record| restore_manifest(&record.id, &operation, &OsTrashPort)),
         );
-        if result.is_ok() {
+        if let Ok(report) = &result {
             registry.invalidate_authority();
+            let mut tracker = ChangedPathTracker::new();
+            tracker.observe_batch(report);
+            tracker.publish(&registry, false);
         }
         let retention = operation.prune_to_recent(MANIFEST_MAX_BATCHES);
         finish_with_retention(result, retention)

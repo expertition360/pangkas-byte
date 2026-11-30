@@ -12,6 +12,7 @@ import { Effect, Schema } from 'effect'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import {
   cancelScan as desktopCancel,
+  refreshScanSubtrees as desktopRefreshScanSubtrees,
   startScan as desktopStart,
   type NativeScanHandle,
   type ProgressSnapshot,
@@ -1076,6 +1077,7 @@ export interface ScanGateway {
     options: ScanRequest,
     onProgress?: (snapshot: ProgressSnapshot) => void,
   ): Promise<ScanSource>
+  refreshAfterMutation?(options: ScanRequest): Promise<ScanSource | null>
   cancel(): Promise<boolean>
   executeBatch(request: CleanupBatchRequest): Promise<BatchOutcome>
   executeSelection(request: CleanupSelectionRequest): Promise<SelectionOutcome>
@@ -1087,6 +1089,7 @@ export interface GatewayDependencies {
   invoke: typeof invoke
   isTauri: typeof isTauri
   startScan: typeof desktopStart
+  refreshScanSubtrees?: typeof desktopRefreshScanSubtrees
   cancelScan: typeof desktopCancel
 }
 
@@ -1094,30 +1097,35 @@ const defaultGatewayDependencies = {
   invoke,
   isTauri,
   startScan: desktopStart,
+  refreshScanSubtrees: desktopRefreshScanSubtrees,
   cancelScan: desktopCancel,
 } satisfies GatewayDependencies
 
+function validateScanRequestThresholds(options: ScanRequest): void {
+  if (
+    !Number.isFinite(options.staleDays) ||
+    options.staleDays < 1 ||
+    options.staleDays > 3_650
+  ) {
+    throw new Error('Stale threshold must be between 1 and 3,650 days.')
+  }
+  if (
+    !Number.isFinite(options.largeMb) ||
+    options.largeMb < 1 ||
+    options.largeMb > 1_048_576
+  ) {
+    throw new Error('Large-file threshold must be between 1 and 1,048,576 MB.')
+  }
+}
+
 function desktopGateway(dependencies: GatewayDependencies): ScanGateway {
+  const refreshSubtrees =
+    dependencies.refreshScanSubtrees ?? desktopRefreshScanSubtrees
   return {
     kind: 'desktop',
     systemInfo: () => fetchDesktopSystemInfo(dependencies.invoke),
     async scan(options, onProgress) {
-      if (
-        !Number.isFinite(options.staleDays) ||
-        options.staleDays < 1 ||
-        options.staleDays > 3_650
-      ) {
-        throw new Error('Stale threshold must be between 1 and 3,650 days.')
-      }
-      if (
-        !Number.isFinite(options.largeMb) ||
-        options.largeMb < 1 ||
-        options.largeMb > 1_048_576
-      ) {
-        throw new Error(
-          'Large-file threshold must be between 1 and 1,048,576 MB.',
-        )
-      }
+      validateScanRequestThresholds(options)
       const info = await fetchDesktopSystemInfo(dependencies.invoke)
       const handle = await runDesktopEffect(
         dependencies.startScan(
@@ -1137,6 +1145,27 @@ function desktopGateway(dependencies: GatewayDependencies): ScanGateway {
         ),
         'tauri-start-scan',
       )
+      return { kind: 'native', handle, systemInfo: info }
+    },
+    async refreshAfterMutation(options) {
+      validateScanRequestThresholds(options)
+      const info = await fetchDesktopSystemInfo(dependencies.invoke)
+      const handle = await runDesktopEffect(
+        refreshSubtrees({
+          target: options.target,
+          stale_secs: Math.round(options.staleDays) * 86_400,
+          large_bytes: Math.round(options.largeMb) * MB,
+          preserve_prefixes: scanPreservePrefixes(
+            info,
+            options.target,
+            options.retainAllFiles,
+          ),
+          home_path: info.homePath,
+          now_epoch_secs: info.nowEpochSecs,
+        }),
+        'tauri-refresh-scan-subtrees',
+      )
+      if (handle === null) return null
       return { kind: 'native', handle, systemInfo: info }
     },
     cancel: () =>

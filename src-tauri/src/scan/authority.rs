@@ -105,27 +105,39 @@ impl ScanAuthorization {
         &self.scan_id
     }
 
-    pub fn item(&self, path: &Path) -> Option<AuthorizedItem> {
+    /// Open a reusable validation session backed by a single read-only SQLite
+    /// connection (or the in-memory slice) so multi-item batches avoid
+    /// reopening the store on every item lookup and tree revalidation.
+    pub fn open_session(&self) -> Result<AuthorizationSession<'_>, String> {
         match &self.source {
-            AuthorizationSource::Memory(items) => items
-                .binary_search_by(|candidate| candidate.path.as_path().cmp(path))
-                .ok()
-                .map(|index| items[index].clone()),
+            AuthorizationSource::Memory(items) => Ok(AuthorizationSession {
+                authority: self,
+                backend: SessionBackend::Memory(items),
+            }),
             AuthorizationSource::Store(store_path) => {
-                let connection = open_read_only(store_path).ok()?;
-                load_store_item(&connection, path).ok().flatten()
+                let connection = open_read_only(store_path)?;
+                let platform = String::from_utf8(read_meta(&connection, "platform")?).map_err(
+                    |error| format!("scan store platform metadata is not valid UTF-8: {error}"),
+                )?;
+                Ok(AuthorizationSession {
+                    authority: self,
+                    backend: SessionBackend::Store {
+                        connection,
+                        platform,
+                    },
+                })
             }
         }
+    }
+
+    pub fn item(&self, path: &Path) -> Option<AuthorizedItem> {
+        self.open_session().ok()?.item(path)
     }
 
     /// Re-walk a selected directory without following symlinks and prove that
     /// its complete current object set still matches the scan snapshot.
     pub fn validate_item_tree(&self, selected: &AuthorizedItem) -> Result<(), String> {
-        if let AuthorizationSource::Store(store_path) = &self.source {
-            return validate_store_item_tree(store_path, selected);
-        }
-
-        self.validate_memory_item_tree(selected)
+        self.open_session()?.validate_item_tree(selected)
     }
 
     #[cfg(test)]
@@ -133,11 +145,13 @@ impl ScanAuthorization {
         &self,
         selected: &AuthorizedItem,
     ) -> Result<TreeValidationReceipt, String> {
-        match &self.source {
-            AuthorizationSource::Store(store_path) => {
-                validate_store_item_tree_receipt(store_path, selected)
-            }
-            AuthorizationSource::Memory(_) => {
+        let session = self.open_session()?;
+        match &session.backend {
+            SessionBackend::Store {
+                connection,
+                platform,
+            } => validate_store_item_tree_receipt(connection, platform, selected),
+            SessionBackend::Memory(_) => {
                 Err("tree validation receipt requires a disk-backed authority".to_owned())
             }
         }
@@ -214,6 +228,81 @@ impl ScanAuthorization {
     }
 }
 
+enum SessionBackend<'a> {
+    Memory(&'a [AuthorizedItem]),
+    Store {
+        connection: Connection,
+        platform: String,
+    },
+}
+
+/// Reusable authority session holding one read-only SQLite connection across
+/// an entire cleanup preflight and mutation batch.
+pub struct AuthorizationSession<'a> {
+    authority: &'a ScanAuthorization,
+    backend: SessionBackend<'a>,
+}
+
+impl AuthorizationSession<'_> {
+    pub fn item(&self, path: &Path) -> Option<AuthorizedItem> {
+        match &self.backend {
+            SessionBackend::Memory(items) => items
+                .binary_search_by(|candidate| candidate.path.as_path().cmp(path))
+                .ok()
+                .map(|index| items[index].clone()),
+            SessionBackend::Store {
+                connection,
+                platform,
+            } => load_store_item_with_dir_id(connection, path, platform)
+                .ok()
+                .flatten()
+                .map(|(item, _)| item),
+        }
+    }
+
+    /// Fast O(1) identity check on the selected root object without a full
+    /// recursive subtree walk. Used between preflight and non-mutating
+    /// Trash preparation; full [`Self::validate_item_tree`] still runs
+    /// immediately before every OS mutation.
+    pub fn validate_item_identity(&self, selected: &AuthorizedItem) -> Result<(), String> {
+        if selected.kind == ItemKind::Dir && !selected.directory_complete {
+            return Err(format!(
+                "directory has incomplete scan coverage: {:?}",
+                selected.path
+            ));
+        }
+        let current = read_metadata_identity(&selected.path)
+            .map_err(|error| format!("cannot revalidate {:?}: {error}", selected.path))?;
+        if current != selected.identity {
+            return Err(format!(
+                "item identity changed since scan: {:?}",
+                selected.path
+            ));
+        }
+        let current_kind = if current.kind == MetadataKind::Dir {
+            ItemKind::Dir
+        } else {
+            ItemKind::File
+        };
+        if current_kind != selected.kind {
+            return Err(format!("item kind changed since scan: {:?}", selected.path));
+        }
+        Ok(())
+    }
+
+    /// Re-walk a selected directory without following symlinks and prove that
+    /// its complete current object set still matches the scan snapshot.
+    pub fn validate_item_tree(&self, selected: &AuthorizedItem) -> Result<(), String> {
+        match &self.backend {
+            SessionBackend::Store {
+                connection,
+                platform,
+            } => validate_store_item_tree(connection, platform, selected),
+            SessionBackend::Memory(_) => self.authority.validate_memory_item_tree(selected),
+        }
+    }
+}
+
 struct RawStoreAuthorizedItem {
     dir_id: Option<i64>,
     path: Option<String>,
@@ -230,12 +319,6 @@ struct RawStoreAuthorizedItem {
     object_device: Option<Vec<u8>>,
     object_inode: Option<Vec<u8>>,
     object_file_id: Option<Vec<u8>>,
-}
-
-fn load_store_item(connection: &Connection, path: &Path) -> Result<Option<AuthorizedItem>, String> {
-    let platform = String::from_utf8(read_meta(connection, "platform")?)
-        .map_err(|error| format!("scan store platform metadata is not valid UTF-8: {error}"))?;
-    load_store_item_with_dir_id(connection, path, &platform).map(|opt| opt.map(|(item, _)| item))
 }
 
 fn load_store_item_with_dir_id(
@@ -536,16 +619,21 @@ pub(crate) struct TreeValidationReceipt {
     pub peak_pending_frames: usize,
 }
 
-fn validate_store_item_tree(store_path: &Path, selected: &AuthorizedItem) -> Result<(), String> {
-    validate_store_item_tree_inner(store_path, selected).map(|_| ())
+fn validate_store_item_tree(
+    connection: &Connection,
+    platform: &str,
+    selected: &AuthorizedItem,
+) -> Result<(), String> {
+    validate_store_item_tree_inner(connection, platform, selected).map(|_| ())
 }
 
 #[cfg(test)]
 fn validate_store_item_tree_receipt(
-    store_path: &Path,
+    connection: &Connection,
+    platform: &str,
     selected: &AuthorizedItem,
 ) -> Result<TreeValidationReceipt, String> {
-    let stats = validate_store_item_tree_inner(store_path, selected)?;
+    let stats = validate_store_item_tree_inner(connection, platform, selected)?;
     Ok(TreeValidationReceipt {
         expected_count: stats.expected_count,
         visited_count: stats.visited_count,
@@ -554,7 +642,8 @@ fn validate_store_item_tree_receipt(
 }
 
 fn validate_store_item_tree_inner(
-    store_path: &Path,
+    connection: &Connection,
+    platform: &str,
     selected: &AuthorizedItem,
 ) -> Result<TreeValidationStats, String> {
     if selected.kind == ItemKind::Dir && !selected.directory_complete {
@@ -564,11 +653,8 @@ fn validate_store_item_tree_inner(
         ));
     }
 
-    let connection = open_read_only(store_path)?;
-    let platform = String::from_utf8(read_meta(&connection, "platform")?)
-        .map_err(|error| format!("scan store platform metadata is not valid UTF-8: {error}"))?;
     let (stored, root_dir_id) =
-        load_store_item_with_dir_id(&connection, &selected.path, &platform)?.ok_or_else(|| {
+        load_store_item_with_dir_id(connection, &selected.path, platform)?.ok_or_else(|| {
             format!(
                 "path is not authorized by the scan store: {:?}",
                 selected.path
@@ -588,7 +674,7 @@ fn validate_store_item_tree_inner(
                 selected.path
             )
         })?;
-        store_descendant_count(&connection, dir_id)?
+        store_descendant_count(connection, dir_id)?
     } else {
         1
     };
@@ -627,12 +713,12 @@ fn validate_store_item_tree_inner(
         let child_name = entry.file_name();
         let child_path_text = path.to_string_lossy();
         let (scanned, child_dir_id) = load_store_child_by_parent(
-            &connection,
+            connection,
             parent_dir_id,
             &parent_path_text,
             child_path_text.as_ref(),
             &child_name.to_string_lossy(),
-            &platform,
+            platform,
         )?
         .ok_or_else(|| format!("new item appeared after scan: {path:?}"))?;
         if let Some((dir_id, entries)) =

@@ -1855,7 +1855,7 @@ export function ScannerPage() {
   ])
 
   const refreshResults = useCallback(
-    async (showResults = false) => {
+    async (showResults = false, preferIncremental = false) => {
       if (gateway === null) return
       const requestId = ++refreshRequestRef.current
       const controller = new AbortController()
@@ -1890,19 +1890,25 @@ export function ScannerPage() {
       setRefreshError(null)
       const targetPath = activeTargetPath(selectedTarget, target, info)
       try {
-        const source = await gateway.scan(
-          {
-            target: targetPath,
-            staleDays: settings.staleDays,
-            largeMb: settings.largeMb,
-            retainAllFiles: selectedTarget === 'folder',
-          },
-          (snapshot) => {
+        const scanRequest = {
+          target: targetPath,
+          staleDays: settings.staleDays,
+          largeMb: settings.largeMb,
+          retainAllFiles: selectedTarget === 'folder',
+        }
+        const incrementalSource =
+          preferIncremental && gateway.refreshAfterMutation !== undefined
+            ? await gateway
+                .refreshAfterMutation(scanRequest)
+                .catch(() => null)
+            : null
+        const source =
+          incrementalSource ??
+          (await gateway.scan(scanRequest, (snapshot) => {
             if (!controller.signal.aborted && !componentDisposedRef.current) {
               setProgress(snapshot)
             }
-          },
-        )
+          }))
         const created = await createResultSession(
           source,
           settings,
@@ -2177,7 +2183,7 @@ export function ScannerPage() {
         setPermanentConfirmed(false)
         closeReceipt()
         setPhase('report')
-        void refreshResults()
+        void refreshResults(false, moved > 0 && !incomplete)
       } catch (error) {
         const message =
           error instanceof Error ? error.message : 'The cleanup failed.'
@@ -2306,7 +2312,10 @@ export function ScannerPage() {
                   : `${restored.movedCount.toLocaleString()} item${restored.movedCount === 1 ? '' : 's'} restored. ${restoreIssues[0]?.path ?? 'Some restore details'}: ${restoreIssues[0]?.reason ?? 'The complete restore detail list is unavailable.'}`,
             },
       )
-      void refreshResults()
+      void refreshResults(
+        false,
+        restored.movedCount > 0 && restoreIssueCount === 0,
+      )
     } catch (error) {
       setReport((current) =>
         current === null

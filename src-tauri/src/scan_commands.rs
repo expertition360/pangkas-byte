@@ -13,6 +13,7 @@
 use crate::scan::authority::ScanAuthorization;
 use crate::scan::classifier::RuntimeClassifierConfig;
 use crate::scan::model::ScanResult;
+use crate::scan::refresh::{refresh_store_subtrees, SubtreeRefreshOutcome};
 use crate::scan::results::{
     CleanupReviewBatch, HierarchicalTreemapView, ResultFilter, ResultPage, ResultReadySnapshot,
     ResultSelection, ResultSelectionView, ResultTreeChildPage, ResultTreeChildrenQuery,
@@ -41,6 +42,7 @@ struct ScanState {
     active: Option<Arc<AtomicBool>>,
     latest: Option<StoredScan>,
     authority: Option<ScanAuthorization>,
+    pending_refresh_paths: Option<Vec<PathBuf>>,
 }
 
 #[derive(Clone)]
@@ -98,6 +100,7 @@ impl ScanRegistry {
             previous_session.pool.close();
         }
         guard.authority = None;
+        guard.pending_refresh_paths = None;
         flag
     }
 
@@ -212,6 +215,20 @@ impl ScanRegistry {
         }
     }
 
+    pub fn record_changed_paths(&self, paths: Vec<PathBuf>) {
+        let mut guard = self.lock_state();
+        if guard.latest.is_some() && !paths.is_empty() {
+            guard.pending_refresh_paths = Some(paths);
+        } else {
+            guard.pending_refresh_paths = None;
+        }
+    }
+
+    pub fn clear_changed_paths(&self) {
+        let mut guard = self.lock_state();
+        guard.pending_refresh_paths = None;
+    }
+
     #[cfg(test)]
     fn install_authority(&self, authority: ScanAuthorization) {
         self.state.lock().expect("registry").authority = Some(authority);
@@ -256,8 +273,10 @@ fn finish_registered_scan_with_session<T>(
         if ok {
             guard.latest = session;
             guard.authority = authority;
+            guard.pending_refresh_paths = None;
         } else {
             guard.latest = None;
+            guard.pending_refresh_paths = None;
         }
         guard.active = None;
         ok
@@ -649,6 +668,84 @@ pub async fn start_scan(
         scan_id,
         cancelled: outcome.cancelled,
     })
+}
+
+/// Incrementally refresh the latest completed scan store for the exact paths
+/// mutated by the most recent confirmed cleanup or restore. Returns `Ok(None)`
+/// whenever a full scan is required (clock drift, changed running owners or
+/// env overrides, hardlinks, >256 changed paths, or no recorded mutation).
+#[tauri::command]
+pub async fn refresh_scan_subtrees(
+    app: AppHandle,
+    mut options: ScanOptions,
+) -> Result<Option<ScanHandle>, String> {
+    validate_ipc_path_limit(
+        options.preserve_prefixes.len(),
+        MAX_IPC_PRESERVE_PREFIXES,
+        "preserve_prefixes",
+    )?;
+    let system_info = crate::settings_commands::get_system_info();
+    options.home_path = system_info.home_path;
+    options.now_epoch_secs = i64::try_from(system_info.now_epoch_secs).unwrap_or(i64::MAX);
+    options.stale_secs = crate::settings_commands::clamp_stale_secs(options.stale_secs);
+    options.large_bytes = crate::settings_commands::clamp_large_bytes(options.large_bytes);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let registry = app.state::<ScanRegistry>();
+        let _operation = registry.acquire_operation()?;
+        let (store_path, changed_paths, previous_scan_id) = {
+            let mut guard = registry.lock_state();
+            if guard.active.is_some() {
+                return Ok(None);
+            }
+            let Some(changed_paths) = guard.pending_refresh_paths.take() else {
+                return Ok(None);
+            };
+            let Some(previous) = guard.latest.take() else {
+                return Ok(None);
+            };
+            previous.pool.close();
+            guard.authority = None;
+            (previous.store_path, changed_paths, previous.scan_id)
+        };
+
+        let runtime_classifier = RuntimeClassifierConfig::detect_host();
+        for prefix in runtime_classifier.preserve_prefixes() {
+            if !options.preserve_prefixes.contains(&prefix) {
+                options.preserve_prefixes.push(prefix);
+            }
+        }
+
+        match refresh_store_subtrees(&store_path, &changed_paths, &options, &runtime_classifier)? {
+            SubtreeRefreshOutcome::Refreshed => {
+                let new_scan_id = uuid::Uuid::new_v4().simple().to_string();
+                let session = StoredScan::new(new_scan_id.clone(), store_path.clone());
+                let authority = ScanAuthorization::from_store(new_scan_id.clone(), store_path);
+                {
+                    let mut guard = registry.lock_state();
+                    guard.latest = Some(session);
+                    guard.authority = Some(authority);
+                    guard.pending_refresh_paths = None;
+                }
+                let _ = app.emit("scan://completed", ());
+                Ok(Some(ScanHandle {
+                    scan_id: new_scan_id,
+                    cancelled: false,
+                }))
+            }
+            SubtreeRefreshOutcome::NeedsFullRescan(_) => {
+                // Restore a fresh read pool over the untouched previous store
+                // until the caller triggers a full scan.
+                let restored_session = StoredScan::new(previous_scan_id, store_path);
+                let mut guard = registry.lock_state();
+                guard.latest = Some(restored_session);
+                guard.pending_refresh_paths = None;
+                Ok(None)
+            }
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]

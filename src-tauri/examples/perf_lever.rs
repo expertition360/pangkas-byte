@@ -325,7 +325,33 @@ fn main() {
                 &samples,
                 &format!("dir={}", canonical_sub.display()),
             );
+            let session = auth.open_session().expect("auth session");
+            let (session_samples, _) =
+                time_query(query_runs, || session.validate_item_tree(&authorized));
+            format_us_samples(
+                "validate_tree_session",
+                &session_samples,
+                &format!("dir={}", canonical_sub.display()),
+            );
+            drop(session);
         }
+        // Release read connections before benchmarking in-place incremental refresh.
+        drop(reused_store);
+        pool.close();
+        let runtime = pangkas_byte_lib::scan::classifier::RuntimeClassifierConfig::default();
+        let (refresh_samples, _) = time_query(query_runs, || {
+            pangkas_byte_lib::scan::refresh::refresh_store_subtrees(
+                &store_path,
+                std::slice::from_ref(&canonical_sub),
+                &opts,
+                &runtime,
+            )
+        });
+        format_us_samples(
+            "incremental_refresh_sub",
+            &refresh_samples,
+            &format!("dir={}", canonical_sub.display()),
+        );
     }
 
     if std::env::var_os("PANGKAS_BENCH_KEEP_STORE").is_none() {

@@ -7,7 +7,7 @@ pub mod ports;
 use crate::deletion::manifest::{ItemState, Journal, JournalItem, JournalMode, RestoreState};
 use crate::deletion::ports::{FileDeleter, OwnerProbe, RestoreRecovery, TrashPort, TrashRecovery};
 use crate::scan::authority::{
-    canonicalize_existing_path, AuthorizedItem, ItemKind, ScanAuthorization,
+    canonicalize_existing_path, AuthorizationSession, AuthorizedItem, ItemKind, ScanAuthorization,
 };
 use crate::scan::classifier::{
     contains_cloud_run, embedded_rule_pack, path_segments_lower, RuntimeClassifierConfig,
@@ -558,7 +558,11 @@ fn execute_batch_with_limit<D: FileDeleter, P: OwnerProbe, J: Journal>(
     rules: &BackendRules,
     options: BatchExecutionOptions<'_>,
 ) -> Result<BatchReport, String> {
-    let preflight = preflight_batch(&request, authority, owner_probe, rules, options.max_items)?;
+    if request.scan_id != authority.scan_id() {
+        return Err("scan_id is stale or unknown".to_owned());
+    }
+    let session = authority.open_session()?;
+    let preflight = preflight_batch(&request, &session, owner_probe, rules, options.max_items)?;
 
     let pending_items = preflight
         .iter()
@@ -607,7 +611,10 @@ fn execute_batch_with_limit<D: FileDeleter, P: OwnerProbe, J: Journal>(
             }
             let index = chunk_index * MAX_BATCH_ITEMS + item_index;
             let item_id = format!("item-{index}");
-            if let Err(reason) = authority.validate_item_tree(&item.authorized) {
+            // Fast O(1) root identity check before non-mutating preparation;
+            // full recursive tree validation runs below immediately before
+            // the OS mutation seam.
+            if let Err(reason) = session.validate_item_identity(&item.authorized) {
                 let persistence_error = journal
                     .mark_terminal(
                         &batch.id,
@@ -675,7 +682,7 @@ fn execute_batch_with_limit<D: FileDeleter, P: OwnerProbe, J: Journal>(
                 continue;
             }
 
-            if let Err(reason) = authority.validate_item_tree(&item.authorized) {
+            if let Err(reason) = session.validate_item_tree(&item.authorized) {
                 let persistence_error = journal
                     .mark_terminal(
                         &batch.id,
@@ -786,14 +793,11 @@ fn execute_batch_with_limit<D: FileDeleter, P: OwnerProbe, J: Journal>(
 
 fn preflight_batch<P: OwnerProbe>(
     request: &BatchRequest,
-    authority: &ScanAuthorization,
+    session: &AuthorizationSession<'_>,
     owner_probe: &P,
     rules: &BackendRules,
     max_items: usize,
 ) -> Result<Vec<PreflightItem>, String> {
-    if request.scan_id != authority.scan_id() {
-        return Err("scan_id is stale or unknown".to_owned());
-    }
     if request.items.is_empty() {
         return Err("cleanup batch must contain at least one item".to_owned());
     }
@@ -826,13 +830,13 @@ fn preflight_batch<P: OwnerProbe>(
     let mut owners_to_check = HashSet::new();
     let mut preflight = Vec::with_capacity(request.items.len());
     for item in &request.items {
-        let authorized = authority
+        let authorized = session
             .item(&item.path)
             .ok_or_else(|| format!("path is not authorized by the latest scan: {:?}", item.path))?;
         if item.kind != authorized.kind {
             return Err(format!("item kind changed since scan: {:?}", item.path));
         }
-        authority.validate_item_tree(&authorized)?;
+        session.validate_item_tree(&authorized)?;
 
         if rules.is_protected(&item.path) {
             return Err(format!(
@@ -1613,7 +1617,7 @@ mod tests {
         let authority = authorize("scan", &path, ItemKind::File, 10);
         let manifest = Manifest::open(manifest_dir.path()).expect("manifest");
         let mut deleter = ReplacingOsDeleter {
-            inner: OsFileDeleter,
+            inner: OsFileDeleter::default(),
             backup: backup.clone(),
         };
 
@@ -1896,7 +1900,7 @@ mod tests {
         );
         let authority = ScanAuthorization::from_result("scan".to_owned(), &mut result);
         let manifest = Manifest::open(manifest_dir.path()).expect("manifest");
-        let mut deleter = OsFileDeleter;
+        let mut deleter = OsFileDeleter::default();
 
         let error = execute_batch(
             request(

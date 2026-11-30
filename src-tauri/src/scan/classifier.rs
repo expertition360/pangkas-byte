@@ -191,7 +191,8 @@ impl RuntimeClassifierConfig {
         let mut config = Self::from_env_with_lookup(|key| std::env::var(key).ok());
         let mut extra_categories = Vec::new();
         for (id, raw) in &config.category_absolute_overrides {
-            if let Ok(canonical) = crate::scan::authority::canonicalize_existing_path(Path::new(raw))
+            if let Ok(canonical) =
+                crate::scan::authority::canonicalize_existing_path(Path::new(raw))
             {
                 let canonical_str = canonical.to_string_lossy().into_owned();
                 if canonical_str != *raw {
@@ -206,7 +207,8 @@ impl RuntimeClassifierConfig {
         }
         let mut extra_temps = Vec::new();
         for raw in &config.extra_temp_cache_absolute {
-            if let Ok(canonical) = crate::scan::authority::canonicalize_existing_path(Path::new(raw))
+            if let Ok(canonical) =
+                crate::scan::authority::canonicalize_existing_path(Path::new(raw))
             {
                 let canonical_str = canonical.to_string_lossy().into_owned();
                 if canonical_str != *raw {

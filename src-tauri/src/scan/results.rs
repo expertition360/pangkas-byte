@@ -8265,9 +8265,7 @@ mod tests {
         assert_eq!(custom_receipt.receipt.verdict, "safe");
         assert_eq!(custom_receipt.category_label.as_deref(), Some("npm cache"));
 
-        let safe_page = result_store
-            .page(ResultFilter::Safe, 0)
-            .expect("safe page");
+        let safe_page = result_store.page(ResultFilter::Safe, 0).expect("safe page");
         assert!(safe_page
             .rows
             .iter()

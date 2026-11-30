@@ -12,6 +12,7 @@ pub mod fold;
 pub mod hardware;
 pub mod model;
 pub mod mounts;
+pub mod refresh;
 pub mod results;
 pub mod store;
 pub mod walker;
@@ -104,7 +105,7 @@ fn active_policy_exclusions_with_roots(
     active
 }
 
-fn active_policy_exclusions(target: &Path, home_path: &str) -> Vec<PathBuf> {
+pub(crate) fn active_policy_exclusions(target: &Path, home_path: &str) -> Vec<PathBuf> {
     active_policy_exclusions_with_roots(
         target,
         home_path,
@@ -663,7 +664,7 @@ fn classification_mask(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn with_prepared_file_entry(
+pub(crate) fn with_prepared_file_entry(
     classifier: &Classifier,
     parent_id: i64,
     parent_path: &Path,
@@ -752,7 +753,7 @@ fn with_prepared_file_entry(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn with_prepared_directory_entry(
+pub(crate) fn with_prepared_directory_entry(
     classifier: &Classifier,
     dir_id: i64,
     parent_id: Option<i64>,
@@ -1393,19 +1394,19 @@ impl ScanSink for BatchedStoreSink {
 }
 
 #[derive(Debug)]
-struct IdentityColumns {
-    metadata_kind: i64,
-    metadata_bytes: u64,
-    modified_secs: i64,
-    modified_nanos: i64,
-    changed_secs: i64,
-    changed_nanos: i64,
-    object_device: Option<u64>,
-    object_inode: Option<u64>,
-    object_file_id: Option<Vec<u8>>,
+pub(crate) struct IdentityColumns {
+    pub(crate) metadata_kind: i64,
+    pub(crate) metadata_bytes: u64,
+    pub(crate) modified_secs: i64,
+    pub(crate) modified_nanos: i64,
+    pub(crate) changed_secs: i64,
+    pub(crate) changed_nanos: i64,
+    pub(crate) object_device: Option<u64>,
+    pub(crate) object_inode: Option<u64>,
+    pub(crate) object_file_id: Option<Vec<u8>>,
 }
 
-fn identity_columns(identity: &MetadataIdentity) -> IdentityColumns {
+pub(crate) fn identity_columns(identity: &MetadataIdentity) -> IdentityColumns {
     let (object_device, object_inode, object_file_id) = object_identity_columns(identity);
     IdentityColumns {
         metadata_kind: metadata_kind_code(identity.kind),
@@ -1476,7 +1477,7 @@ fn verdict_code(verdict: &str) -> i64 {
     }
 }
 
-fn compile_target_platform() -> &'static str {
+pub(crate) fn compile_target_platform() -> &'static str {
     #[cfg(target_os = "macos")]
     {
         "darwin"
@@ -2807,7 +2808,7 @@ fn walk_or_split_directory(
     )))
 }
 
-fn normalize_scan_options(opts: &ScanOptions) -> Result<ScanOptions, ScanError> {
+pub(crate) fn normalize_scan_options(opts: &ScanOptions) -> Result<ScanOptions, ScanError> {
     // Rule 12 applies at the root too: a target that cannot be listed is an
     // error report, never an empty success.
     let root_meta = fs::symlink_metadata(&opts.target).map_err(|_| ScanError::InvalidTarget {

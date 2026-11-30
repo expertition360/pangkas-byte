@@ -16,7 +16,7 @@ use scan_commands::{
     get_scan_result_receipt, get_scan_result_selection_view, get_scan_result_tree_children,
     get_scan_result_tree_reveal, get_scan_result_tree_selection,
     get_scan_result_tree_selection_statuses, get_scan_result_tree_window, get_scan_result_treemap,
-    start_scan, ScanRegistry,
+    refresh_scan_subtrees, start_scan, ScanRegistry,
 };
 use settings_commands::{get_settings, get_system_info, save_settings};
 
@@ -48,6 +48,7 @@ pub fn run() {
         .manage(ScanRegistry::default())
         .invoke_handler(tauri::generate_handler![
             start_scan,
+            refresh_scan_subtrees,
             cancel_scan,
             get_scan_result_initial,
             get_scan_result_page,

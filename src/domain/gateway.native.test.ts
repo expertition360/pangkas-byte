@@ -6,6 +6,7 @@ import {
 } from './gateway'
 import {
   cancelScan as desktopCancel,
+  refreshScanSubtrees as desktopRefreshScanSubtrees,
   startScan as desktopStart,
   type ProgressSnapshot,
   type ScanAdapterDependencies,
@@ -22,11 +23,15 @@ const startScan = vi.fn(
     onProgress?: (snapshot: ProgressSnapshot) => void,
   ) => desktopStart(options, onProgress, scanDependencies),
 )
+const refreshScanSubtrees = vi.fn((options: ScanOptionsWire) =>
+  desktopRefreshScanSubtrees(options, scanDependencies),
+)
 const cancelScan = vi.fn(() => desktopCancel(scanDependencies))
 const dependencies = {
   invoke,
   isTauri,
   startScan,
+  refreshScanSubtrees,
   cancelScan,
 } satisfies GatewayDependencies
 
@@ -156,5 +161,56 @@ describe('desktop scan gateway', () => {
         groupId: 'selection-native-1',
       },
     })
+  })
+
+  it('uses refresh_scan_subtrees for incremental post-mutation refresh and handles null fallback', async () => {
+    invoke.mockImplementation((command: string) => {
+      if (command === 'get_system_info') {
+        return Promise.resolve({
+          home_path: '/Users/demo',
+          platform: 'macos',
+          now_epoch_secs: 1_700_000_000,
+        })
+      }
+      if (command === 'refresh_scan_subtrees') {
+        return Promise.resolve({ scanId: 'native-scan-2', cancelled: false })
+      }
+      return Promise.resolve(null)
+    })
+
+    const gateway = await resolveGateway(dependencies)
+    const refreshed = await gateway.refreshAfterMutation?.({
+      target: '/Users/demo',
+      staleDays: 90,
+      largeMb: 100,
+      retainAllFiles: false,
+    })
+    expect(refreshed).toEqual({
+      kind: 'native',
+      handle: { scanId: 'native-scan-2', cancelled: false },
+      systemInfo: {
+        homePath: '/Users/demo',
+        platform: 'darwin',
+        nowEpochSecs: 1_700_000_000,
+      },
+    })
+
+    invoke.mockImplementation((command: string) => {
+      if (command === 'get_system_info') {
+        return Promise.resolve({
+          home_path: '/Users/demo',
+          platform: 'macos',
+          now_epoch_secs: 1_700_000_000,
+        })
+      }
+      return Promise.resolve(null)
+    })
+    const fallback = await gateway.refreshAfterMutation?.({
+      target: '/Users/demo',
+      staleDays: 90,
+      largeMb: 100,
+      retainAllFiles: false,
+    })
+    expect(fallback).toBeNull()
   })
 })

@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
 }))
 
 import {
+  refreshScanSubtrees,
   ScanAdapterError,
   startScan,
   type ScanAdapterDependencies,
@@ -104,5 +105,23 @@ describe('scan adapter', () => {
     ).rejects.toThrow(
       'start_scan failed inside the Tauri boundary: not enough free space for scan metadata',
     )
+  })
+
+  it('decodes incremental subtree refresh handles and null fallback responses', async () => {
+    mocks.invoke.mockResolvedValueOnce({
+      scanId: 'native-scan-2',
+      cancelled: false,
+    })
+    await expect(
+      Effect.runPromise(refreshScanSubtrees(options, dependencies)),
+    ).resolves.toEqual({ scanId: 'native-scan-2', cancelled: false })
+    expect(mocks.invoke).toHaveBeenCalledWith('refresh_scan_subtrees', {
+      options,
+    })
+
+    mocks.invoke.mockResolvedValueOnce(null)
+    await expect(
+      Effect.runPromise(refreshScanSubtrees(options, dependencies)),
+    ).resolves.toBeNull()
   })
 })

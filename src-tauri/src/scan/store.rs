@@ -27,9 +27,9 @@ pub(crate) const STALE_SELECTION_RECEIPT_BYTES_KEY: &str = "stale_selection_summ
 pub(crate) const STALE_SELECTION_RECEIPT_FOLDERS_KEY: &str = "stale_selection_summary_folder_count";
 pub(crate) const SUBTREE_MASK_VALID_KEY: &str = "subtree_mask_valid";
 pub(crate) const RUNTIME_CLASSIFIER_META_KEY: &str = "runtime_classifier_json";
-const PADDED_U64_WIDTH: usize = 20;
+pub(crate) const PADDED_U64_WIDTH: usize = 20;
 
-const INSERT_ENTRY_SQL: &str = "INSERT INTO entries (
+pub(crate) const INSERT_ENTRY_SQL: &str = "INSERT INTO entries (
    dir_id, parent_id, name, path, parent_path, sequence, kind, visible,
    deletion_authorized, logical_bytes, cleanup_bytes, allocated_bytes,
    modified_epoch, is_symlink, duplicate_link, counts_toward_unique,
@@ -1072,7 +1072,7 @@ impl Drop for ScanStore {
     }
 }
 
-fn execute_insert_entry(
+pub(crate) fn execute_insert_entry(
     statement: &mut rusqlite::CachedStatement<'_>,
     entry: &StoredEntry<'_>,
 ) -> Result<(), String> {
@@ -1126,7 +1126,7 @@ fn execute_insert_entry(
     Ok(())
 }
 
-fn sql_i64(value: u64, label: &str) -> Result<i64, String> {
+pub(crate) fn sql_i64(value: u64, label: &str) -> Result<i64, String> {
     i64::try_from(value).map_err(|_| format!("{label} exceeds SQLite's signed integer range"))
 }
 

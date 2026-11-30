@@ -62,6 +62,9 @@ const NativeScanHandleValue = Schema.Opaque<NativeScanHandle>()(
 )
 
 const decodeNativeScanHandle = Schema.decodeUnknownSync(NativeScanHandleValue)
+const decodeOptionalNativeScanHandle = Schema.decodeUnknownSync(
+  Schema.NullOr(NativeScanHandleValue),
+)
 const decodeCancelResult = Schema.decodeUnknownSync(Schema.Boolean)
 
 const defaultDependencies = {
@@ -150,6 +153,37 @@ export const cancelScan = (
     catch: (cause) =>
       new ScanAdapterError(
         `cancel_scan failed inside the Tauri boundary: ${describeBoundaryCause(cause)}`,
+        cause,
+      ),
+  })
+
+/**
+ * Incrementally refresh the latest completed scan store after a confirmed
+ * cleanup or restore. Resolves `null` when a full scan is required.
+ */
+export const refreshScanSubtrees = (
+  options: ScanOptionsWire,
+  dependencies: ScanAdapterDependencies = defaultDependencies,
+): Effect.Effect<NativeScanHandle | null, ScanAdapterError> =>
+  Effect.tryPromise({
+    try: async () => {
+      if (
+        !Number.isFinite(options.stale_secs) ||
+        options.stale_secs < 0 ||
+        !Number.isFinite(options.large_bytes) ||
+        options.large_bytes < 0
+      ) {
+        throw new Error('Scan thresholds must be finite non-negative numbers.')
+      }
+      return decodeOptionalNativeScanHandle(
+        await dependencies.invoke<unknown>('refresh_scan_subtrees', {
+          options,
+        }),
+      )
+    },
+    catch: (cause) =>
+      new ScanAdapterError(
+        `refresh_scan_subtrees failed inside the Tauri boundary: ${describeBoundaryCause(cause)}`,
         cause,
       ),
   })
