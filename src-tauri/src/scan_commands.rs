@@ -355,11 +355,15 @@ fn execute_scan_to_store(
     on_progress: &mut dyn FnMut(&Progress),
 ) -> Result<ScanResult, String> {
     let mut throttle = ProgressThrottle::new(PROGRESS_MIN_INTERVAL);
+    let mut emitted_finalizing = false;
     let result = run_scan_to_store(
         &options,
         &cancel,
         &mut |progress| {
-            if throttle.allow(Instant::now()) {
+            if progress.phase == "finalizing" {
+                emitted_finalizing = true;
+                on_progress(progress);
+            } else if throttle.allow(Instant::now()) {
                 on_progress(progress);
             }
         },
@@ -367,12 +371,14 @@ fn execute_scan_to_store(
         quota,
     )
     .map_err(|error| error.to_string())?;
-    on_progress(&Progress {
-        entries_seen: result.entries_seen,
-        bytes_seen: result.root.logical_bytes,
-        current_dir: result.root.path.clone(),
-        phase: "finalizing",
-    });
+    if !emitted_finalizing {
+        on_progress(&Progress {
+            entries_seen: result.entries_seen,
+            bytes_seen: result.root.logical_bytes,
+            current_dir: result.root.path.clone(),
+            phase: "finalizing",
+        });
+    }
     Ok(result)
 }
 

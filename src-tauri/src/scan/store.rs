@@ -242,21 +242,127 @@ fn checked_increment(value: u64, label: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("{label} overflow"))
 }
 
+/// Hardware-derived SQLite ingest tuning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreTuning {
+    pub cache_kib: u64,
+    pub sorter_threads: u32,
+}
+
+impl Default for StoreTuning {
+    fn default() -> Self {
+        Self {
+            cache_kib: SQLITE_CACHE_KIB,
+            sorter_threads: 4,
+        }
+    }
+}
+
+/// Owned batch item sent from walker threads to the dedicated SQLite writer.
+#[derive(Debug)]
+pub struct OwnedStoredEntry {
+    pub path: String,
+    pub parent_path: Option<String>,
+    pub sequence: u64,
+    pub kind: i64,
+    pub visible: bool,
+    pub deletion_authorized: bool,
+    pub logical_bytes: u64,
+    pub cleanup_bytes: u64,
+    pub allocated_bytes: Option<u64>,
+    pub modified_epoch: Option<i64>,
+    pub is_symlink: bool,
+    pub duplicate_link: bool,
+    pub counts_toward_unique: bool,
+    pub directory_complete: bool,
+    pub estimated: bool,
+    pub notable_files: u64,
+    pub directories: u64,
+    pub folded_files: u64,
+    pub folded_bytes: u64,
+    pub age0_files: u64,
+    pub age0_bytes: u64,
+    pub age1_files: u64,
+    pub age1_bytes: u64,
+    pub unknown_gaps: u64,
+    pub metadata_kind: i64,
+    pub metadata_bytes: u64,
+    pub modified_secs: i64,
+    pub modified_nanos: i64,
+    pub changed_secs: i64,
+    pub changed_nanos: i64,
+    pub object_device: Option<u64>,
+    pub object_inode: Option<u64>,
+    pub object_file_id: Option<Vec<u8>>,
+    pub verdict: i64,
+    pub large: bool,
+    pub stale: bool,
+}
+
+impl OwnedStoredEntry {
+    pub fn as_stored(&self) -> StoredEntry<'_> {
+        StoredEntry {
+            path: &self.path,
+            parent_path: self.parent_path.as_deref(),
+            sequence: self.sequence,
+            kind: self.kind,
+            visible: self.visible,
+            deletion_authorized: self.deletion_authorized,
+            logical_bytes: self.logical_bytes,
+            cleanup_bytes: self.cleanup_bytes,
+            allocated_bytes: self.allocated_bytes,
+            modified_epoch: self.modified_epoch,
+            is_symlink: self.is_symlink,
+            duplicate_link: self.duplicate_link,
+            counts_toward_unique: self.counts_toward_unique,
+            directory_complete: self.directory_complete,
+            estimated: self.estimated,
+            notable_files: self.notable_files,
+            directories: self.directories,
+            folded_files: self.folded_files,
+            folded_bytes: self.folded_bytes,
+            age0_files: self.age0_files,
+            age0_bytes: self.age0_bytes,
+            age1_files: self.age1_files,
+            age1_bytes: self.age1_bytes,
+            unknown_gaps: self.unknown_gaps,
+            metadata_kind: self.metadata_kind,
+            metadata_bytes: self.metadata_bytes,
+            modified_secs: self.modified_secs,
+            modified_nanos: self.modified_nanos,
+            changed_secs: self.changed_secs,
+            changed_nanos: self.changed_nanos,
+            object_device: self.object_device,
+            object_inode: self.object_inode,
+            object_file_id: self.object_file_id.as_deref(),
+            verdict: self.verdict,
+            large: self.large,
+            stale: self.stale,
+        }
+    }
+}
+
 /// Open a scan store without ever creating or modifying the database file.
 /// Query connections are short-lived and owned by one result or authority
 /// operation, so SQLite's no-mutex mode is sufficient here.
 pub fn open_read_only(path: &Path) -> Result<Connection, String> {
+    open_read_only_with_cache(path, 8_192)
+}
+
+/// Open a read-only connection with a hardware-scaled SQLite page cache.
+pub fn open_read_only_with_cache(path: &Path, cache_kib: u64) -> Result<Connection, String> {
     let connection = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|error| error.to_string())?;
+    let cache_kib = cache_kib.clamp(1_024, 65_536);
     connection
-        .execute_batch(
+        .execute_batch(&format!(
             "PRAGMA temp_store=FILE;
-             PRAGMA cache_size=-8192;
-             PRAGMA mmap_size=0;",
-        )
+             PRAGMA cache_size=-{cache_kib};
+             PRAGMA mmap_size=0;"
+        ))
         .map_err(|error| error.to_string())?;
     Ok(connection)
 }
@@ -274,6 +380,14 @@ pub fn read_meta(connection: &Connection, key: &str) -> Result<Vec<u8>, String> 
 
 impl ScanStore {
     pub fn create(path: PathBuf, quota: StoreQuota) -> Result<Self, String> {
+        Self::create_with_tuning(path, quota, StoreTuning::default())
+    }
+
+    pub fn create_with_tuning(
+        path: PathBuf,
+        quota: StoreQuota,
+        tuning: StoreTuning,
+    ) -> Result<Self, String> {
         let parent = path
             .parent()
             .ok_or_else(|| "scan-store path has no parent".to_owned())?;
@@ -285,6 +399,8 @@ impl ScanStore {
         }
         remove_store_files(&path)?;
         let connection = Connection::open(&path).map_err(|error| error.to_string())?;
+        let cache_kib = tuning.cache_kib.clamp(4 * 1024, 256 * 1024);
+        let sorter_threads = tuning.sorter_threads.clamp(1, 8);
         connection
             .execute_batch(&format!(
                 // A scan store is unpublished until its terminal marker is
@@ -298,10 +414,10 @@ impl ScanStore {
                  PRAGMA synchronous=OFF;
                  PRAGMA locking_mode=EXCLUSIVE;
                  PRAGMA temp_store=FILE;
-                 PRAGMA cache_size=-{SQLITE_CACHE_KIB};
+                 PRAGMA cache_size=-{cache_kib};
                  PRAGMA mmap_size=0;
                  PRAGMA cache_spill=ON;
-                 PRAGMA threads=4;
+                 PRAGMA threads={sorter_threads};
                  PRAGMA foreign_keys=ON;
                  CREATE TABLE scan_meta (
                    key TEXT PRIMARY KEY,
@@ -432,52 +548,44 @@ impl ScanStore {
                 .connection
                 .prepare_cached(INSERT_ENTRY_SQL)
                 .map_err(|error| error.to_string())?;
-            statement
-                .execute(params![
-                    entry.path,
-                    entry.parent_path,
-                    sql_i64(entry.sequence, "sequence")?,
-                    entry.kind,
-                    entry.visible,
-                    entry.deletion_authorized,
-                    sql_i64(entry.logical_bytes, "logical bytes")?,
-                    sql_i64(entry.cleanup_bytes, "cleanup bytes")?,
-                    entry
-                        .allocated_bytes
-                        .map(|value| sql_i64(value, "allocated bytes"))
-                        .transpose()?,
-                    entry.modified_epoch,
-                    entry.is_symlink,
-                    entry.duplicate_link,
-                    entry.counts_toward_unique,
-                    entry.directory_complete,
-                    entry.estimated,
-                    sql_i64(entry.notable_files, "notable files")?,
-                    sql_i64(entry.directories, "directories")?,
-                    sql_i64(entry.folded_files, "folded files")?,
-                    sql_i64(entry.folded_bytes, "folded bytes")?,
-                    sql_i64(entry.age0_files, "age-band files")?,
-                    sql_i64(entry.age0_bytes, "age-band bytes")?,
-                    sql_i64(entry.age1_files, "age-band files")?,
-                    sql_i64(entry.age1_bytes, "age-band bytes")?,
-                    sql_i64(entry.unknown_gaps, "unknown gaps")?,
-                    entry.metadata_kind,
-                    sql_i64(entry.metadata_bytes, "metadata bytes")?,
-                    entry.modified_secs,
-                    entry.modified_nanos,
-                    entry.changed_secs,
-                    entry.changed_nanos,
-                    entry.object_device.map(u64::to_be_bytes),
-                    entry.object_inode.map(u64::to_be_bytes),
-                    entry.object_file_id,
-                    entry.verdict,
-                    entry.large,
-                    entry.stale,
-                ])
-                .map_err(|error| error.to_string())?;
+            execute_insert_entry(&mut statement, entry)?;
         }
         self.result_counts.observe(entry)?;
         self.finish_write()
+    }
+
+    /// Insert a batch of owned entries reusing one cached SQLite statement
+    /// across the whole batch to avoid per-row statement lookup overhead.
+    pub fn insert_owned_batch(&mut self, entries: &[OwnedStoredEntry]) -> Result<(), String> {
+        let mut cursor = 0;
+        while cursor < entries.len() {
+            let until_commit = WRITE_BATCH_ENTRIES - (self.writes % WRITE_BATCH_ENTRIES);
+            let until_quota = QUOTA_CHECK_ENTRIES - (self.writes % QUOTA_CHECK_ENTRIES);
+            let step = usize::try_from(until_commit.min(until_quota))
+                .unwrap_or(usize::MAX)
+                .min(entries.len() - cursor)
+                .max(1);
+            let chunk = &entries[cursor..cursor + step];
+            {
+                let mut statement = self
+                    .connection
+                    .prepare_cached(INSERT_ENTRY_SQL)
+                    .map_err(|error| error.to_string())?;
+                for owned in chunk {
+                    let stored = owned.as_stored();
+                    execute_insert_entry(&mut statement, &stored)?;
+                    self.result_counts.observe(&stored)?;
+                }
+            }
+            self.writes += chunk.len() as u64;
+            if self.writes.is_multiple_of(WRITE_BATCH_ENTRIES) {
+                self.commit_batch()?;
+            } else if self.writes.is_multiple_of(QUOTA_CHECK_ENTRIES) {
+                self.check_quota()?;
+            }
+            cursor += chunk.len();
+        }
+        Ok(())
     }
 
     /// Register a multi-link object in SQLite and return whether this is its
@@ -866,6 +974,56 @@ impl Drop for ScanStore {
             self.transaction_open = false;
         }
     }
+}
+
+fn execute_insert_entry(
+    statement: &mut rusqlite::CachedStatement<'_>,
+    entry: &StoredEntry<'_>,
+) -> Result<(), String> {
+    statement
+        .execute(params![
+            entry.path,
+            entry.parent_path,
+            sql_i64(entry.sequence, "sequence")?,
+            entry.kind,
+            entry.visible,
+            entry.deletion_authorized,
+            sql_i64(entry.logical_bytes, "logical bytes")?,
+            sql_i64(entry.cleanup_bytes, "cleanup bytes")?,
+            entry
+                .allocated_bytes
+                .map(|value| sql_i64(value, "allocated bytes"))
+                .transpose()?,
+            entry.modified_epoch,
+            entry.is_symlink,
+            entry.duplicate_link,
+            entry.counts_toward_unique,
+            entry.directory_complete,
+            entry.estimated,
+            sql_i64(entry.notable_files, "notable files")?,
+            sql_i64(entry.directories, "directories")?,
+            sql_i64(entry.folded_files, "folded files")?,
+            sql_i64(entry.folded_bytes, "folded bytes")?,
+            sql_i64(entry.age0_files, "age-band files")?,
+            sql_i64(entry.age0_bytes, "age-band bytes")?,
+            sql_i64(entry.age1_files, "age-band files")?,
+            sql_i64(entry.age1_bytes, "age-band bytes")?,
+            sql_i64(entry.unknown_gaps, "unknown gaps")?,
+            entry.metadata_kind,
+            sql_i64(entry.metadata_bytes, "metadata bytes")?,
+            entry.modified_secs,
+            entry.modified_nanos,
+            entry.changed_secs,
+            entry.changed_nanos,
+            entry.object_device.map(u64::to_be_bytes),
+            entry.object_inode.map(u64::to_be_bytes),
+            entry.object_file_id,
+            entry.verdict,
+            entry.large,
+            entry.stale,
+        ])
+        .map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 fn sql_i64(value: u64, label: &str) -> Result<i64, String> {

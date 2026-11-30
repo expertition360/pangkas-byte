@@ -9,6 +9,7 @@
 pub mod authority;
 pub mod classifier;
 pub mod fold;
+pub mod hardware;
 pub mod model;
 pub mod mounts;
 pub mod results;
@@ -20,21 +21,27 @@ use authority::{
     ObjectIdentity,
 };
 use classifier::Classifier;
+use hardware::HardwareProfile;
 use model::{DirNode, Gap, GapStatus, ScanResult};
 use mounts::MountContext;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use store::{ScanCompletion, ScanStore, ScanSummary, StoreQuota, StoredEntry};
+use store::{
+    OwnedStoredEntry, ScanCompletion, ScanStore, ScanSummary, StoreQuota, StoreTuning, StoredEntry,
+};
 
 /// Cap on individually retained gap entries. Beyond this, gaps still count
 /// toward totals but stop being listed, with the overflow recorded.
 pub const MAX_KEPT_GAPS: usize = 10_000;
 const PARALLEL_FRONTIER_DEPTH: usize = 3;
+const MAX_DYNAMIC_SPLIT_DEPTH: usize = 12;
+const MAX_DYNAMIC_SPLIT_NODES: usize = 4_096;
+const MAX_IN_MEMORY_HARDLINKS: usize = 131_072;
 
 /// Paths never scanned by policy. On macOS this covers autofs triggers
 /// (`/home`, `/net` — their read_dir blocks on network timeouts), the
@@ -736,54 +743,427 @@ fn with_prepared_directory_entry(
     action(&entry)
 }
 
-#[derive(Clone)]
-struct SharedStoreSink {
-    inner: Arc<Mutex<StoreSink>>,
-    classifier: Arc<Classifier>,
-    path: PathBuf,
-    kept_gaps: Arc<AtomicUsize>,
+#[allow(clippy::too_many_arguments)]
+fn build_owned_file_entry(
+    classifier: &Classifier,
+    parent_path: &Path,
+    parent_class_ctx: Option<&classifier::DirClassContext>,
+    sequence: u64,
+    info: &walker::FileInfo,
+    duplicate_link: bool,
+    counts_toward_unique: bool,
+    visible: bool,
+    estimated: bool,
+) -> OwnedStoredEntry {
+    let path = info.path.to_string_lossy().into_owned();
+    let classification = visible.then(|| match parent_class_ctx {
+        Some(dir_ctx) => {
+            let file_name = info
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy())
+                .unwrap_or_default();
+            classifier.classify_index_in_dir(
+                dir_ctx,
+                &path,
+                file_name.as_ref(),
+                info.logical_bytes,
+                Some(info.modified_epoch),
+            )
+        }
+        None => {
+            classifier.classify_index(&path, info.logical_bytes, Some(info.modified_epoch), false)
+        }
+    });
+    let identity = identity_columns(&info.metadata_identity);
+    OwnedStoredEntry {
+        path,
+        parent_path: Some(parent_path.to_string_lossy().into_owned()),
+        sequence,
+        kind: 1,
+        visible,
+        deletion_authorized: info.metadata_identity.object.is_some(),
+        logical_bytes: info.logical_bytes,
+        cleanup_bytes: if counts_toward_unique {
+            info.logical_bytes
+        } else {
+            0
+        },
+        allocated_bytes: info.allocated_bytes,
+        modified_epoch: Some(info.modified_epoch),
+        is_symlink: info.is_symlink,
+        duplicate_link,
+        counts_toward_unique,
+        directory_complete: true,
+        estimated,
+        notable_files: 0,
+        directories: 0,
+        folded_files: 0,
+        folded_bytes: 0,
+        age0_files: 0,
+        age0_bytes: 0,
+        age1_files: 0,
+        age1_bytes: 0,
+        unknown_gaps: 0,
+        metadata_kind: identity.metadata_kind,
+        metadata_bytes: identity.metadata_bytes,
+        modified_secs: identity.modified_secs,
+        modified_nanos: identity.modified_nanos,
+        changed_secs: identity.changed_secs,
+        changed_nanos: identity.changed_nanos,
+        object_device: identity.object_device,
+        object_inode: identity.object_inode,
+        object_file_id: identity.object_file_id,
+        verdict: i64::from(
+            classification.is_some_and(|classification| classification.verdict_safe),
+        ),
+        large: classification.is_some_and(|classification| classification.large),
+        stale: classification.is_some_and(|classification| classification.stale),
+    }
 }
 
-impl SharedStoreSink {
-    fn new(sink: StoreSink) -> Self {
-        let classifier = sink
-            .classifier
-            .as_ref()
-            .expect("store sink is configured before it is shared")
-            .clone();
-        let path = sink.store.path().to_path_buf();
+#[allow(clippy::too_many_arguments)]
+fn build_owned_directory_entry(
+    classifier: &Classifier,
+    path: &Path,
+    parent_path: Option<&Path>,
+    dir_class_ctx: Option<&classifier::DirClassContext>,
+    sequence: u64,
+    node: &DirNode,
+    identity: &MetadataIdentity,
+    directory_complete: bool,
+    is_root: bool,
+) -> OwnedStoredEntry {
+    let path_text = path.to_string_lossy().into_owned();
+    let classification = match dir_class_ctx {
+        Some(dir_ctx) => classifier.classify_directory_index(dir_ctx, node.logical_bytes),
+        None => classifier.classify_index(&path_text, node.logical_bytes, None, true),
+    };
+    let identity_columns = identity_columns(identity);
+    OwnedStoredEntry {
+        path: path_text,
+        parent_path: parent_path.map(|path| path.to_string_lossy().into_owned()),
+        sequence,
+        kind: 0,
+        visible: !is_root,
+        deletion_authorized: !is_root && directory_complete,
+        logical_bytes: node.logical_bytes,
+        cleanup_bytes: node.logical_bytes,
+        allocated_bytes: node.allocated_known.then_some(node.allocated_bytes),
+        modified_epoch: None,
+        is_symlink: false,
+        duplicate_link: false,
+        counts_toward_unique: true,
+        directory_complete,
+        estimated: node.estimated,
+        notable_files: node.notable_files,
+        directories: node.directories,
+        folded_files: node.folded_files,
+        folded_bytes: node.folded_bytes,
+        age0_files: node.age_bands[0].files,
+        age0_bytes: node.age_bands[0].bytes,
+        age1_files: node.age_bands[1].files,
+        age1_bytes: node.age_bands[1].bytes,
+        unknown_gaps: node.unknown_gaps,
+        metadata_kind: identity_columns.metadata_kind,
+        metadata_bytes: identity_columns.metadata_bytes,
+        modified_secs: identity_columns.modified_secs,
+        modified_nanos: identity_columns.modified_nanos,
+        changed_secs: identity_columns.changed_secs,
+        changed_nanos: identity_columns.changed_nanos,
+        object_device: identity_columns.object_device,
+        object_inode: identity_columns.object_inode,
+        object_file_id: identity_columns.object_file_id,
+        verdict: i64::from(classification.verdict_safe),
+        large: classification.large,
+        stale: classification.stale,
+    }
+}
+
+enum WriterMessage {
+    Batch(Vec<OwnedStoredEntry>),
+    Gap {
+        sequence: u64,
+        path: String,
+        status: i64,
+    },
+    RecordHardlink {
+        platform: &'static str,
+        device: u64,
+        inode: u64,
+    },
+    RegisterHardlinkSync {
+        platform: &'static str,
+        device: u64,
+        inode: u64,
+        reply: mpsc::SyncSender<Result<bool, String>>,
+    },
+}
+
+#[derive(Default)]
+struct BoundedHardlinkState {
+    seen: HashSet<(u64, u64)>,
+    spilled: bool,
+}
+
+struct HardlinkCoordinator {
+    platform: &'static str,
+    state: Mutex<BoundedHardlinkState>,
+}
+
+impl HardlinkCoordinator {
+    fn new(platform: &'static str) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(sink)),
-            classifier,
-            path,
-            kept_gaps: Arc::new(AtomicUsize::new(0)),
+            platform,
+            state: Mutex::new(BoundedHardlinkState::default()),
         }
     }
 
-    fn with_sink<T>(
+    fn register(
         &self,
-        action: impl FnOnce(&mut StoreSink) -> Result<T, String>,
-    ) -> Result<T, String> {
-        let mut sink = self
-            .inner
-            .lock()
-            .map_err(|_| "scan store writer is poisoned".to_owned())?;
-        action(&mut sink)
-    }
-
-    fn into_sink(self) -> Result<StoreSink, String> {
-        Arc::try_unwrap(self.inner)
-            .map_err(|_| "scan store still has active workers".to_owned())?
-            .into_inner()
-            .map_err(|_| "scan store writer is poisoned".to_owned())
-    }
-
-    fn insert_prepared(&self, entry: &StoredEntry<'_>) -> Result<(), String> {
-        self.with_sink(|sink| sink.store.insert_entry(entry))
+        info: &walker::FileInfo,
+        sender: &mpsc::SyncSender<WriterMessage>,
+        writer_error: &Mutex<Option<String>>,
+    ) -> Result<bool, String> {
+        if info.hardlink_count.is_some_and(|count| count <= 1) {
+            return Ok(true);
+        }
+        let Some((device, inode)) = info.object_identity else {
+            return Ok(true);
+        };
+        let use_sqlite = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| "hardlink ledger is poisoned".to_owned())?;
+            if guard.spilled {
+                true
+            } else if guard.seen.contains(&(device, inode)) {
+                return Ok(false);
+            } else if guard.seen.len() < MAX_IN_MEMORY_HARDLINKS {
+                guard.seen.insert((device, inode));
+                drop(guard);
+                // Persist asynchronously so the SQLite hardlink table stays
+                // complete without blocking the scanning worker.
+                if sender
+                    .send(WriterMessage::RecordHardlink {
+                        platform: self.platform,
+                        device,
+                        inode,
+                    })
+                    .is_err()
+                {
+                    return Err(read_writer_error(writer_error));
+                }
+                return Ok(true);
+            } else {
+                // In-memory cap reached: all prior keys were already sent via
+                // RecordHardlink in FIFO order ahead of this message, so SQLite
+                // now holds the complete authoritative set.
+                guard.seen.clear();
+                guard.seen.shrink_to_fit();
+                guard.spilled = true;
+                true
+            }
+        };
+        debug_assert!(use_sqlite);
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if sender
+            .send(WriterMessage::RegisterHardlinkSync {
+                platform: self.platform,
+                device,
+                inode,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return Err(read_writer_error(writer_error));
+        }
+        reply_rx
+            .recv()
+            .unwrap_or_else(|_| Err(read_writer_error(writer_error)))
     }
 }
 
-impl ScanSink for SharedStoreSink {
+fn read_writer_error(error_slot: &Mutex<Option<String>>) -> String {
+    error_slot
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .unwrap_or_else(|| "scan store writer stopped unexpectedly".to_owned())
+}
+
+struct StoreWriterHandle {
+    sender: Option<mpsc::SyncSender<WriterMessage>>,
+    thread: Option<std::thread::JoinHandle<(StoreSink, Option<String>)>>,
+    writer_error: Arc<Mutex<Option<String>>>,
+    classifier: Arc<Classifier>,
+    hardlinks: Arc<HardlinkCoordinator>,
+    path: PathBuf,
+    kept_gaps: Arc<AtomicUsize>,
+    batch_size: usize,
+}
+
+impl StoreWriterHandle {
+    fn spawn(sink: StoreSink, profile: &HardwareProfile) -> Self {
+        let classifier = sink
+            .classifier
+            .as_ref()
+            .expect("store sink is configured before writer starts")
+            .clone();
+        let platform = sink
+            .platform
+            .expect("store sink platform is configured before writer starts");
+        let path = sink.store.path().to_path_buf();
+        let (tx, rx) = mpsc::sync_channel::<WriterMessage>(profile.writer_channel_batches.max(2));
+        let writer_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let thread_error = Arc::clone(&writer_error);
+        let thread = std::thread::spawn(move || {
+            let mut sink = sink;
+            let mut first_error: Option<String> = None;
+            while let Ok(message) = rx.recv() {
+                let outcome = match message {
+                    WriterMessage::Batch(entries) => sink.store.insert_owned_batch(&entries),
+                    WriterMessage::Gap {
+                        sequence,
+                        path,
+                        status,
+                    } => sink.store.insert_gap(sequence, &path, status),
+                    WriterMessage::RecordHardlink {
+                        platform,
+                        device,
+                        inode,
+                    } => sink
+                        .store
+                        .register_hardlink(platform, Some(2), Some((device, inode)))
+                        .map(|_| ()),
+                    WriterMessage::RegisterHardlinkSync {
+                        platform,
+                        device,
+                        inode,
+                        reply,
+                    } => {
+                        let res =
+                            sink.store
+                                .register_hardlink(platform, Some(2), Some((device, inode)));
+                        match res {
+                            Ok(inserted) => {
+                                let _ = reply.send(Ok(inserted));
+                                Ok(())
+                            }
+                            Err(err) => {
+                                let _ = reply.send(Err(err.clone()));
+                                Err(err)
+                            }
+                        }
+                    }
+                };
+                if let Err(err) = outcome {
+                    if let Ok(mut slot) = thread_error.lock() {
+                        slot.get_or_insert_with(|| err.clone());
+                    }
+                    first_error = Some(err);
+                    // Drop rx on loop exit so blocked worker sends wake up.
+                    break;
+                }
+            }
+            (sink, first_error)
+        });
+        Self {
+            sender: Some(tx),
+            thread: Some(thread),
+            writer_error,
+            classifier,
+            hardlinks: Arc::new(HardlinkCoordinator::new(platform)),
+            path,
+            kept_gaps: Arc::new(AtomicUsize::new(0)),
+            batch_size: profile.writer_batch_entries.max(64),
+        }
+    }
+
+    fn client(&self) -> BatchedStoreSink {
+        BatchedStoreSink {
+            sender: self
+                .sender
+                .as_ref()
+                .expect("writer channel is open while creating clients")
+                .clone(),
+            writer_error: Arc::clone(&self.writer_error),
+            classifier: Arc::clone(&self.classifier),
+            hardlinks: Arc::clone(&self.hardlinks),
+            path: self.path.clone(),
+            kept_gaps: Arc::clone(&self.kept_gaps),
+            batch_size: self.batch_size,
+            pending: Vec::with_capacity(self.batch_size),
+        }
+    }
+
+    fn join(mut self) -> Result<(StoreSink, Option<String>), String> {
+        drop(self.sender.take());
+        self.thread
+            .take()
+            .ok_or_else(|| "scan store writer was already joined".to_owned())?
+            .join()
+            .map_err(|_| "scan store writer thread panicked".to_owned())
+    }
+}
+
+struct BatchedStoreSink {
+    sender: mpsc::SyncSender<WriterMessage>,
+    writer_error: Arc<Mutex<Option<String>>>,
+    classifier: Arc<Classifier>,
+    hardlinks: Arc<HardlinkCoordinator>,
+    path: PathBuf,
+    kept_gaps: Arc<AtomicUsize>,
+    batch_size: usize,
+    pending: Vec<OwnedStoredEntry>,
+}
+
+impl Clone for BatchedStoreSink {
+    fn clone(&self) -> Self {
+        Self {
+            sender: self.sender.clone(),
+            writer_error: Arc::clone(&self.writer_error),
+            classifier: Arc::clone(&self.classifier),
+            hardlinks: Arc::clone(&self.hardlinks),
+            path: self.path.clone(),
+            kept_gaps: Arc::clone(&self.kept_gaps),
+            batch_size: self.batch_size,
+            pending: Vec::with_capacity(self.batch_size),
+        }
+    }
+}
+
+impl BatchedStoreSink {
+    fn flush(&mut self) -> Result<(), String> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let batch = std::mem::replace(&mut self.pending, Vec::with_capacity(self.batch_size));
+        self.sender
+            .send(WriterMessage::Batch(batch))
+            .map_err(|_| read_writer_error(&self.writer_error))
+    }
+
+    fn push_entry(&mut self, entry: OwnedStoredEntry) -> Result<(), String> {
+        self.pending.push(entry);
+        if self.pending.len() >= self.batch_size {
+            self.flush()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for BatchedStoreSink {
+    fn drop(&mut self) {
+        if !self.pending.is_empty() {
+            let batch = std::mem::take(&mut self.pending);
+            let _ = self.sender.send(WriterMessage::Batch(batch));
+        }
+    }
+}
+
+impl ScanSink for BatchedStoreSink {
     fn retains_children(&self) -> bool {
         false
     }
@@ -793,17 +1173,21 @@ impl ScanSink for SharedStoreSink {
     }
 
     fn register_hardlink(&mut self, info: &walker::FileInfo) -> Result<bool, String> {
-        if info.hardlink_count.is_some_and(|count| count <= 1) {
-            return Ok(true);
-        }
-        self.with_sink(|sink| sink.register_hardlink(info))
+        self.hardlinks
+            .register(info, &self.sender, &self.writer_error)
     }
 
     fn record_gap(&mut self, sequence: u64, path: &Path, status: GapStatus) -> Result<(), String> {
         if self.kept_gaps.fetch_add(1, Ordering::Relaxed) >= MAX_KEPT_GAPS {
             return Ok(());
         }
-        self.with_sink(|sink| sink.record_gap(sequence, path, status))
+        self.sender
+            .send(WriterMessage::Gap {
+                sequence,
+                path: path.to_string_lossy().into_owned(),
+                status: gap_status_code(status),
+            })
+            .map_err(|_| read_writer_error(&self.writer_error))
     }
 
     fn record_file(
@@ -817,7 +1201,7 @@ impl ScanSink for SharedStoreSink {
         visible: bool,
         estimated: bool,
     ) -> Result<(), String> {
-        with_prepared_file_entry(
+        let entry = build_owned_file_entry(
             &self.classifier,
             parent_path,
             parent_class_ctx,
@@ -827,8 +1211,8 @@ impl ScanSink for SharedStoreSink {
             counts_toward_unique,
             visible,
             estimated,
-            |entry| self.insert_prepared(entry),
-        )
+        );
+        self.push_entry(entry)
     }
 
     fn record_directory(
@@ -842,7 +1226,7 @@ impl ScanSink for SharedStoreSink {
         directory_complete: bool,
         is_root: bool,
     ) -> Result<(), String> {
-        with_prepared_directory_entry(
+        let entry = build_owned_directory_entry(
             &self.classifier,
             path,
             parent_path,
@@ -852,8 +1236,8 @@ impl ScanSink for SharedStoreSink {
             identity,
             directory_complete,
             is_root,
-            |entry| self.insert_prepared(entry),
-        )
+        );
+        self.push_entry(entry)
     }
 
     fn record_partial_directory(
@@ -865,7 +1249,7 @@ impl ScanSink for SharedStoreSink {
         node: &DirNode,
         identity: &MetadataIdentity,
     ) -> Result<(), String> {
-        with_prepared_directory_entry(
+        let entry = build_owned_directory_entry(
             &self.classifier,
             path,
             parent_path,
@@ -875,8 +1259,8 @@ impl ScanSink for SharedStoreSink {
             identity,
             false,
             false,
-            |entry| self.insert_prepared(entry),
-        )
+        );
+        self.push_entry(entry)
     }
 
     fn finish(
@@ -885,6 +1269,7 @@ impl ScanSink for SharedStoreSink {
         summary: &mut ScanSummary,
         started: Instant,
     ) -> Result<(), String> {
+        self.flush()?;
         summary.duration_ms = started.elapsed().as_millis() as u64;
         Ok(())
     }
@@ -1251,12 +1636,19 @@ pub fn run_scan_to_store(
 ) -> Result<ScanResult, ScanError> {
     let started = Instant::now();
     let normalized = normalize_scan_options(opts)?;
+    let profile = HardwareProfile::detect(&normalized.target);
     let store_path = store_path.as_ref().to_path_buf();
+    let tuning = StoreTuning {
+        cache_kib: profile.sqlite_cache_kib,
+        sorter_threads: profile.sqlite_sorter_threads,
+    };
     let store =
-        ScanStore::create(store_path.clone(), quota).map_err(|message| ScanError::Store {
-            path: store_path.clone(),
-            operation: "create",
-            message,
+        ScanStore::create_with_tuning(store_path.clone(), quota, tuning).map_err(|message| {
+            ScanError::Store {
+                path: store_path.clone(),
+                operation: "create",
+                message,
+            }
         })?;
     let mut store_sink = StoreSink::new(store);
     if let Err(message) = store_sink.configure(&normalized) {
@@ -1276,18 +1668,32 @@ pub fn run_scan_to_store(
         };
     }
 
-    let shared_sink = SharedStoreSink::new(store_sink);
-    let walk_result = run_parallel_store_walk(normalized, cancel, progress_cb, shared_sink.clone());
-    let mut store_sink = shared_sink
-        .into_sink()
-        .map_err(|message| ScanError::Store {
+    let writer = StoreWriterHandle::spawn(store_sink, &profile);
+    let walk_result =
+        run_parallel_store_walk(normalized, cancel, progress_cb, writer.client(), &profile);
+    let (mut store_sink, writer_error) = writer.join().map_err(|message| ScanError::Store {
+        path: store_path.clone(),
+        operation: "recover writer",
+        message,
+    })?;
+
+    let walk_result = match (walk_result, writer_error) {
+        (Ok(_), Some(message)) => Err(ScanError::Store {
             path: store_path.clone(),
-            operation: "recover writer",
+            operation: "write store",
             message,
-        })?;
+        }),
+        (other, _) => other,
+    };
 
     match walk_result {
         Ok((mut result, mut summary)) => {
+            progress_cb(&Progress {
+                entries_seen: result.entries_seen,
+                bytes_seen: result.root.logical_bytes,
+                current_dir: result.root.path.clone(),
+                phase: "finalizing",
+            });
             let completion = if result.cancelled {
                 ScanCompletion::Cancelled
             } else {
@@ -1322,6 +1728,7 @@ struct RootTask {
     id: usize,
     parent_id: usize,
     parent_path: PathBuf,
+    depth: usize,
     info: walker::FileInfo,
     discovery_sequence: u64,
     has_policy_descendants: bool,
@@ -1359,6 +1766,150 @@ enum WorkerEvent {
         acknowledged: mpsc::SyncSender<()>,
     },
     Finished(WorkerReport),
+}
+
+struct SplitParentRecord {
+    node_id: usize,
+    frontier_node: FrontierNode,
+    entries_seen: u64,
+    bytes_seen: u64,
+    policy_skips: u64,
+    gaps: Vec<Gap>,
+    gap_overflow: u64,
+    cancelled: bool,
+}
+
+struct DynamicWorkState {
+    queue: VecDeque<RootTask>,
+    next_task_id: usize,
+    next_frontier_id: usize,
+    active_workers: usize,
+    split_nodes_created: usize,
+    split_records: Vec<SplitParentRecord>,
+    total_tasks_spawned: usize,
+    stop: bool,
+}
+
+struct DynamicWorkPool {
+    state: Mutex<DynamicWorkState>,
+    available: Condvar,
+    queued_count: AtomicUsize,
+}
+
+impl DynamicWorkPool {
+    fn new(initial_tasks: Vec<RootTask>, initial_frontier_len: usize) -> Self {
+        let count = initial_tasks.len();
+        Self {
+            state: Mutex::new(DynamicWorkState {
+                queue: VecDeque::from(initial_tasks),
+                next_task_id: count,
+                next_frontier_id: initial_frontier_len,
+                active_workers: 0,
+                split_nodes_created: 0,
+                split_records: Vec::new(),
+                total_tasks_spawned: count,
+                stop: false,
+            }),
+            available: Condvar::new(),
+            queued_count: AtomicUsize::new(count),
+        }
+    }
+
+    fn pop_task(&self, cancel: &AtomicBool) -> Option<RootTask> {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if guard.stop || cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            if let Some(task) = guard.queue.pop_front() {
+                guard.active_workers += 1;
+                self.queued_count
+                    .store(guard.queue.len(), Ordering::Relaxed);
+                return Some(task);
+            }
+            if guard.active_workers == 0 {
+                return None;
+            }
+            guard = self
+                .available
+                .wait(guard)
+                .unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    fn finish_worker_step(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.active_workers = guard.active_workers.saturating_sub(1);
+        if guard.active_workers == 0 && guard.queue.is_empty() {
+            self.available.notify_all();
+        }
+    }
+
+    fn signal_stop(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.stop = true;
+        self.available.notify_all();
+    }
+
+    fn can_split(&self, worker_count: usize, depth: usize) -> bool {
+        worker_count > 1
+            && depth < MAX_DYNAMIC_SPLIT_DEPTH
+            && self.queued_count.load(Ordering::Relaxed) < worker_count * 2
+    }
+}
+
+struct SplitParentCommit {
+    parent_path: PathBuf,
+    depth: usize,
+    frontier_node: FrontierNode,
+    children: Vec<(walker::FileInfo, u64, InitialDirState)>,
+    entries_seen: u64,
+    bytes_seen: u64,
+    policy_skips: u64,
+    gaps: Vec<Gap>,
+    gap_overflow: u64,
+    cancelled: bool,
+}
+
+impl DynamicWorkPool {
+    /// Promote a directory whose children should fan out across workers into a
+    /// dynamic frontier node and enqueue its child directories as tasks.
+    fn push_split(&self, commit: SplitParentCommit) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let node_id = guard.next_frontier_id;
+        guard.next_frontier_id += 1;
+        guard.split_nodes_created += 1;
+        guard.split_records.push(SplitParentRecord {
+            node_id,
+            frontier_node: commit.frontier_node,
+            entries_seen: commit.entries_seen,
+            bytes_seen: commit.bytes_seen,
+            policy_skips: commit.policy_skips,
+            gaps: commit.gaps,
+            gap_overflow: commit.gap_overflow,
+            cancelled: commit.cancelled,
+        });
+        for (info, sequence, child_state) in commit.children {
+            let task_id = guard.next_task_id;
+            guard.next_task_id += 1;
+            guard.total_tasks_spawned += 1;
+            guard.queue.push_back(RootTask {
+                id: task_id,
+                parent_id: node_id,
+                parent_path: commit.parent_path.clone(),
+                depth: commit.depth + 1,
+                info,
+                discovery_sequence: sequence,
+                has_policy_descendants: child_state.has_policy_descendants,
+                has_excluded_mount_descendants: child_state.has_excluded_mount_descendants,
+                preserve_state: child_state.preserve_state,
+                dir_class_ctx: child_state.dir_class_ctx,
+            });
+        }
+        self.queued_count
+            .store(guard.queue.len(), Ordering::Relaxed);
+        self.available.notify_all();
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1416,7 +1967,8 @@ fn run_parallel_store_walk(
     normalized_opts: ScanOptions,
     cancel: &AtomicBool,
     progress_cb: &mut dyn FnMut(&Progress),
-    sink: SharedStoreSink,
+    sink: BatchedStoreSink,
+    profile: &HardwareProfile,
 ) -> Result<(ScanResult, ScanSummary), ScanError> {
     let entry_budget = (normalized_opts.max_entries > 0)
         .then(|| Arc::new(AtomicU64::new(normalized_opts.max_entries)));
@@ -1536,6 +2088,7 @@ fn run_parallel_store_walk(
                             id: tasks.len(),
                             parent_id: node_id,
                             parent_path: frame.node.path.clone(),
+                            depth: child_depth,
                             info,
                             discovery_sequence: sequence,
                             has_policy_descendants: next_state.has_policy_descendants,
@@ -1580,44 +2133,36 @@ fn run_parallel_store_walk(
     }
 
     if !cancelled && !tasks.is_empty() {
-        let task_count = tasks.len();
-        let worker_count = std::thread::available_parallelism()
-            .map(std::num::NonZeroUsize::get)
-            .unwrap_or(1)
-            .min(8)
-            .min(task_count);
-        let tasks = Arc::new(tasks);
-        let next_task = Arc::new(AtomicUsize::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
+        let initial_task_count = tasks.len();
+        let worker_count = profile.walker_threads.max(1).min(
+            if initial_task_count == 1 && profile.walker_threads > 1 {
+                profile.walker_threads
+            } else {
+                initial_task_count.max(profile.walker_threads.min(4))
+            },
+        );
+        let pool = Arc::new(DynamicWorkPool::new(tasks, frontier.len()));
         let worker_opts = Arc::new(normalized_opts);
         let shared_mounts = Arc::new(engine.mount_ctx.clone());
         let (events_tx, events_rx) = mpsc::channel();
-        let mut latest_progress = vec![(0_u64, 0_u64); task_count];
-        let mut completed_tasks = vec![false; task_count];
-        let mut finished = 0_usize;
-        let mut worker_entries = 0_u64;
-        let mut worker_bytes = 0_u64;
+        let mut progress_by_task: std::collections::HashMap<usize, (u64, u64)> =
+            std::collections::HashMap::new();
+        let mut active_entries = 0_u64;
+        let mut active_bytes = 0_u64;
+        let mut completed_reports: Vec<WorkerReport> = Vec::new();
         let mut first_error = None;
 
         std::thread::scope(|scope| {
             for _ in 0..worker_count {
-                let tasks = Arc::clone(&tasks);
-                let next_task = Arc::clone(&next_task);
-                let stop = Arc::clone(&stop);
+                let pool = Arc::clone(&pool);
                 let worker_opts = Arc::clone(&worker_opts);
                 let shared_mounts = Arc::clone(&shared_mounts);
                 let active_exclusions = Arc::clone(&active_exclusions);
                 let entry_budget = entry_budget.clone();
-                let sink = engine.sink.clone();
+                let mut worker_sink = engine.sink.clone();
                 let events_tx = events_tx.clone();
-                scope.spawn(move || loop {
-                    if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let task_id = next_task.fetch_add(1, Ordering::Relaxed);
-                    let Some(task) = tasks.get(task_id).cloned() else {
-                        break;
-                    };
+                scope.spawn(move || {
+                    while let Some(task) = pool.pop_task(cancel) {
                     let mut opts = (*worker_opts).clone();
                     opts.target = task.info.path.clone();
                     let progress_tx = events_tx.clone();
@@ -1647,7 +2192,7 @@ fn run_parallel_store_walk(
                         policy_skips: 0,
                         last_progress_emit: None,
                         sequence: (u64::try_from(task.id).unwrap_or(u64::MAX - 1) + 1) << 32,
-                        sink: sink.clone(),
+                        sink: worker_sink,
                         opts,
                     };
                     let initial_state = InitialDirState {
@@ -1656,34 +2201,84 @@ fn run_parallel_store_walk(
                         preserve_state: task.preserve_state,
                         dir_class_ctx: task.dir_class_ctx,
                     };
-                    let result = walk_engine_from_root(
-                        &mut worker,
-                        task.info,
-                        task.discovery_sequence,
-                        Some(&task.parent_path),
-                        false,
-                        Some(initial_state),
-                    );
-                    if matches!(
-                        result,
-                        Err(ref error) if !matches!(error, ScanError::TargetUnreadable { .. })
-                    ) {
-                        stop.store(true, Ordering::Relaxed);
-                    }
-                    let report = WorkerReport {
-                        task_id: task.id,
-                        parent_id: task.parent_id,
-                        discovery_sequence: task.discovery_sequence,
-                        entries_seen: worker.entries_seen,
-                        bytes_seen: worker.bytes_seen,
-                        policy_skips: worker.policy_skips,
-                        gaps: std::mem::take(&mut worker.gaps),
-                        gap_overflow: worker.gap_overflow,
-                        result,
+
+                    let try_split = pool.can_split(worker_count, task.depth) && {
+                        let guard = pool.state.lock().unwrap_or_else(|p| p.into_inner());
+                        guard.split_nodes_created < MAX_DYNAMIC_SPLIT_NODES
                     };
-                    if events_tx.send(WorkerEvent::Finished(report)).is_err() {
-                        break;
+
+                    let report_opt = if try_split {
+                        match walk_or_split_directory(
+                            &mut worker,
+                            &pool,
+                            &task,
+                            initial_state,
+                        ) {
+                            Ok(SplitOutcome::Split) => None,
+                            Ok(SplitOutcome::Finished(outcome)) => Some(WorkerReport {
+                                task_id: task.id,
+                                parent_id: task.parent_id,
+                                discovery_sequence: task.discovery_sequence,
+                                entries_seen: worker.entries_seen,
+                                bytes_seen: worker.bytes_seen,
+                                policy_skips: worker.policy_skips,
+                                gaps: std::mem::take(&mut worker.gaps),
+                                gap_overflow: worker.gap_overflow,
+                                result: Ok(outcome),
+                            }),
+                            Err(error) => {
+                                if !matches!(error, ScanError::TargetUnreadable { .. }) {
+                                    pool.signal_stop();
+                                }
+                                Some(WorkerReport {
+                                    task_id: task.id,
+                                    parent_id: task.parent_id,
+                                    discovery_sequence: task.discovery_sequence,
+                                    entries_seen: worker.entries_seen,
+                                    bytes_seen: worker.bytes_seen,
+                                    policy_skips: worker.policy_skips,
+                                    gaps: std::mem::take(&mut worker.gaps),
+                                    gap_overflow: worker.gap_overflow,
+                                    result: Err(error),
+                                })
+                            }
+                        }
+                    } else {
+                        let result = walk_engine_from_root(
+                            &mut worker,
+                            task.info,
+                            task.discovery_sequence,
+                            Some(&task.parent_path),
+                            false,
+                            Some(initial_state),
+                        );
+                        if matches!(
+                            result,
+                            Err(ref error) if !matches!(error, ScanError::TargetUnreadable { .. })
+                        ) {
+                            pool.signal_stop();
+                        }
+                        Some(WorkerReport {
+                            task_id: task.id,
+                            parent_id: task.parent_id,
+                            discovery_sequence: task.discovery_sequence,
+                            entries_seen: worker.entries_seen,
+                            bytes_seen: worker.bytes_seen,
+                            policy_skips: worker.policy_skips,
+                            gaps: std::mem::take(&mut worker.gaps),
+                            gap_overflow: worker.gap_overflow,
+                            result,
+                        })
+                    };
+                    worker_sink = worker.sink;
+                    pool.finish_worker_step();
+                    if let Some(report) = report_opt {
+                        if events_tx.send(WorkerEvent::Finished(report)).is_err() {
+                            break;
+                        }
                     }
+                    }
+                    let _ = worker_sink.flush();
                 });
             }
             drop(events_tx);
@@ -1695,83 +2290,133 @@ fn run_parallel_store_walk(
                         progress,
                         acknowledged,
                     } => {
-                        latest_progress[task_id] = (progress.entries_seen, progress.bytes_seen);
-                        let active_entries =
-                            latest_progress.iter().map(|value| value.0).sum::<u64>();
-                        let active_bytes = latest_progress.iter().map(|value| value.1).sum::<u64>();
+                        let prev = progress_by_task
+                            .insert(task_id, (progress.entries_seen, progress.bytes_seen))
+                            .unwrap_or((0, 0));
+                        active_entries = active_entries
+                            .saturating_sub(prev.0)
+                            .saturating_add(progress.entries_seen);
+                        active_bytes = active_bytes
+                            .saturating_sub(prev.1)
+                            .saturating_add(progress.bytes_seen);
                         (engine.progress_cb)(&Progress {
                             entries_seen: engine.entries_seen + active_entries,
                             bytes_seen: engine.bytes_seen + active_bytes,
                             current_dir: progress.current_dir,
                             phase: "walking",
                         });
+                        if cancel.load(Ordering::Relaxed) {
+                            pool.signal_stop();
+                        }
                         let _ = acknowledged.send(());
                     }
                     WorkerEvent::Finished(report) => {
-                        finished += 1;
-                        completed_tasks[report.task_id] = true;
-                        latest_progress[report.task_id] = (report.entries_seen, report.bytes_seen);
-                        worker_entries += report.entries_seen;
-                        worker_bytes += report.bytes_seen;
-                        engine.policy_skips += report.policy_skips;
-                        engine.gap_overflow += report.gap_overflow;
-                        for gap in report.gaps {
-                            if engine.gaps.len() < MAX_KEPT_GAPS {
-                                engine.gaps.push(gap);
-                            } else {
-                                engine.gap_overflow += 1;
+                        let prev = progress_by_task
+                            .insert(report.task_id, (report.entries_seen, report.bytes_seen))
+                            .unwrap_or((0, 0));
+                        active_entries = active_entries
+                            .saturating_sub(prev.0)
+                            .saturating_add(report.entries_seen);
+                        active_bytes = active_bytes
+                            .saturating_sub(prev.1)
+                            .saturating_add(report.bytes_seen);
+                        if let Err(ref error) = report.result {
+                            if !matches!(error, ScanError::TargetUnreadable { .. }) {
+                                pool.signal_stop();
                             }
                         }
-                        match report.result {
-                            Ok((child, child_cancelled, child_complete)) => {
-                                cancelled |= child_cancelled;
-                                let parent = frontier[report.parent_id]
-                                    .as_mut()
-                                    .expect("worker task has a frontier parent");
-                                parent.authorization_complete &= child_complete;
-                                parent.node.absorb_dir_rollup(&child);
-                            }
-                            Err(ScanError::TargetUnreadable { path, status }) => {
-                                if let Err(error) =
-                                    engine.record_gap_at(report.discovery_sequence, path, status)
-                                {
-                                    stop.store(true, Ordering::Relaxed);
-                                    first_error.get_or_insert(error);
-                                }
-                                let parent = frontier[report.parent_id]
-                                    .as_mut()
-                                    .expect("unreadable task has a frontier parent");
-                                parent.node.note_gap();
-                                parent.authorization_complete = false;
-                            }
-                            Err(error) => {
-                                stop.store(true, Ordering::Relaxed);
-                                first_error.get_or_insert(error);
-                            }
-                        }
+                        completed_reports.push(report);
                     }
                 }
             }
         });
 
+        let mut pool_state = pool.state.lock().unwrap_or_else(|p| p.into_inner());
+        let total_tasks_spawned = pool_state.total_tasks_spawned;
+        let split_count = pool_state.split_records.len();
+        if frontier.len() < pool_state.next_frontier_id {
+            frontier.resize_with(pool_state.next_frontier_id, || None);
+        }
+        let split_records = std::mem::take(&mut pool_state.split_records);
+        let remaining_queue: Vec<RootTask> = pool_state.queue.drain(..).collect();
+        drop(pool_state);
+
+        let mut worker_entries = 0_u64;
+        let mut worker_bytes = 0_u64;
+        for record in split_records {
+            worker_entries += record.entries_seen;
+            worker_bytes += record.bytes_seen;
+            engine.policy_skips += record.policy_skips;
+            engine.gap_overflow += record.gap_overflow;
+            cancelled |= record.cancelled;
+            for gap in record.gaps {
+                if engine.gaps.len() < MAX_KEPT_GAPS {
+                    engine.gaps.push(gap);
+                } else {
+                    engine.gap_overflow += 1;
+                }
+            }
+            frontier[record.node_id] = Some(record.frontier_node);
+        }
+
+        let finished_count = completed_reports.len() + split_count;
+        for report in completed_reports {
+            worker_entries += report.entries_seen;
+            worker_bytes += report.bytes_seen;
+            engine.policy_skips += report.policy_skips;
+            engine.gap_overflow += report.gap_overflow;
+            for gap in report.gaps {
+                if engine.gaps.len() < MAX_KEPT_GAPS {
+                    engine.gaps.push(gap);
+                } else {
+                    engine.gap_overflow += 1;
+                }
+            }
+            match report.result {
+                Ok((child, child_cancelled, child_complete)) => {
+                    cancelled |= child_cancelled;
+                    let parent = frontier[report.parent_id]
+                        .as_mut()
+                        .expect("worker task has a frontier parent");
+                    parent.authorization_complete &= child_complete;
+                    parent.node.absorb_dir_rollup(&child);
+                }
+                Err(ScanError::TargetUnreadable { path, status }) => {
+                    if let Err(error) =
+                        engine.record_gap_at(report.discovery_sequence, path, status)
+                    {
+                        first_error.get_or_insert(error);
+                    }
+                    let parent = frontier[report.parent_id]
+                        .as_mut()
+                        .expect("unreadable task has a frontier parent");
+                    parent.node.note_gap();
+                    parent.authorization_complete = false;
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+
         if let Some(error) = first_error {
             return Err(error);
         }
-        if finished != task_count {
+        if finished_count != total_tasks_spawned {
             if cancel.load(Ordering::Relaxed) {
                 cancelled = true;
-                for (index, task) in tasks.iter().enumerate() {
-                    if !completed_tasks[index] {
-                        if let Some(parent) = frontier[task.parent_id].as_mut() {
-                            parent.authorization_complete = false;
-                        }
+                for task in &remaining_queue {
+                    if let Some(parent) = frontier[task.parent_id].as_mut() {
+                        parent.authorization_complete = false;
                     }
                 }
             } else {
                 return Err(ScanError::Store {
                     path: engine.sink.path.clone(),
                     operation: "join scan workers",
-                    message: format!("{finished} of {task_count} root tasks returned a result"),
+                    message: format!(
+                        "{finished_count} of {total_tasks_spawned} root tasks returned a result"
+                    ),
                 });
             }
         }
@@ -1828,6 +2473,10 @@ fn run_parallel_store_walk(
             root = Some(node);
         }
     }
+    engine
+        .sink
+        .flush()
+        .map_err(|message| engine.store_error("flush frontier directory", message))?;
     let root = root.expect("root frontier is always present");
     let summary = engine.summary(0, Some(&root));
     let result = ScanResult {
@@ -1842,6 +2491,140 @@ fn run_parallel_store_walk(
         scan_id: None,
     };
     Ok((result, summary))
+}
+
+enum SplitOutcome {
+    Split,
+    Finished((DirNode, bool, bool)),
+}
+
+fn walk_or_split_directory(
+    worker: &mut Engine<'_, BatchedStoreSink>,
+    pool: &DynamicWorkPool,
+    task: &RootTask,
+    initial_state: InitialDirState,
+) -> Result<SplitOutcome, ScanError> {
+    let target = task.info.path.clone();
+    let iterator =
+        walker::DirectoryReader::open(&target).map_err(|err| ScanError::TargetUnreadable {
+            path: target.clone(),
+            status: walker::gap_status_for(&err),
+        })?;
+    let estimated_root = worker.mount_ctx.is_estimate(&target);
+    let mut frame = Frame {
+        node: DirNode {
+            estimated: estimated_root,
+            ..DirNode::empty(target.clone())
+        },
+        iterator,
+        identity: Some(task.info.metadata_identity.clone()),
+        discovery_sequence: task.discovery_sequence,
+        authorization_complete: true,
+        has_policy_descendants: initial_state.has_policy_descendants,
+        has_excluded_mount_descendants: initial_state.has_excluded_mount_descendants,
+        preserve_state: initial_state.preserve_state,
+        dir_class_ctx: initial_state.dir_class_ctx,
+    };
+    let mut sub_dirs: Vec<(walker::FileInfo, u64, InitialDirState)> = Vec::new();
+    let mut cancelled = false;
+    let mut enumeration_complete = true;
+
+    loop {
+        match worker.observe(std::slice::from_mut(&mut frame))? {
+            Step::Finalize | Step::Done => break,
+            Step::Cancelled => {
+                cancelled = true;
+                enumeration_complete = false;
+                break;
+            }
+            Step::Continue => {}
+            Step::Descend { info, sequence } => {
+                let next_state = worker.dir_state_for(Some(initial_state), &info.path);
+                sub_dirs.push((info, sequence, next_state));
+            }
+            Step::Measure { info, sequence } => {
+                measure_file(worker, &mut frame, info, sequence)?;
+            }
+        }
+    }
+
+    if !cancelled && sub_dirs.len() >= 2 {
+        pool.push_split(SplitParentCommit {
+            parent_path: target,
+            depth: task.depth,
+            frontier_node: FrontierNode {
+                node: frame.node,
+                identity: frame.identity.expect("split directory has identity"),
+                discovery_sequence: frame.discovery_sequence,
+                enumeration_complete,
+                authorization_complete: frame.authorization_complete,
+                parent_id: Some(task.parent_id),
+                dir_class_ctx: frame.dir_class_ctx,
+            },
+            children: sub_dirs,
+            entries_seen: worker.entries_seen,
+            bytes_seen: worker.bytes_seen,
+            policy_skips: worker.policy_skips,
+            gaps: std::mem::take(&mut worker.gaps),
+            gap_overflow: worker.gap_overflow,
+            cancelled: false,
+        });
+        return Ok(SplitOutcome::Split);
+    }
+
+    if cancelled {
+        if !sub_dirs.is_empty() {
+            frame.authorization_complete = false;
+        }
+    } else if let Some((child_info, child_seq, child_state)) = sub_dirs.pop() {
+        match walk_engine_from_root(
+            worker,
+            child_info,
+            child_seq,
+            Some(&target),
+            false,
+            Some(child_state),
+        ) {
+            Ok((child_node, child_cancelled, child_complete)) => {
+                cancelled |= child_cancelled;
+                frame.authorization_complete &= child_complete;
+                frame.node.absorb_dir_rollup(&child_node);
+            }
+            Err(ScanError::TargetUnreadable { path, status }) => {
+                worker.record_gap_at(child_seq, path, status)?;
+                frame.node.note_gap();
+                frame.authorization_complete = false;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    let root_complete = !cancelled
+        && enumeration_complete
+        && frame.authorization_complete
+        && frame.node.unknown_gaps == 0
+        && frame
+            .identity
+            .as_ref()
+            .is_some_and(|identity| identity.object.is_some());
+    worker
+        .sink
+        .record_directory(
+            &frame.node.path,
+            Some(&task.parent_path),
+            frame.dir_class_ctx.as_ref(),
+            frame.discovery_sequence,
+            &frame.node,
+            frame.identity.as_ref().expect("directory has identity"),
+            root_complete,
+            false,
+        )
+        .map_err(|message| worker.store_error("record split leaf directory", message))?;
+    Ok(SplitOutcome::Finished((
+        frame.node,
+        cancelled,
+        root_complete,
+    )))
 }
 
 fn normalize_scan_options(opts: &ScanOptions) -> Result<ScanOptions, ScanError> {
