@@ -27,6 +27,7 @@ pub(crate) const STALE_SELECTION_RECEIPT_BYTES_KEY: &str = "stale_selection_summ
 pub(crate) const STALE_SELECTION_RECEIPT_FOLDERS_KEY: &str = "stale_selection_summary_folder_count";
 pub(crate) const SUBTREE_MASK_VALID_KEY: &str = "subtree_mask_valid";
 pub(crate) const RUNTIME_CLASSIFIER_META_KEY: &str = "runtime_classifier_json";
+pub(crate) const PRESERVE_PREFIXES_META_KEY: &str = "preserve_prefixes_json";
 pub(crate) const PADDED_U64_WIDTH: usize = 20;
 
 pub(crate) const INSERT_ENTRY_SQL: &str = "INSERT INTO entries (
@@ -573,6 +574,20 @@ impl ScanStore {
         let encoded = serde_json::to_string(config)
             .map_err(|error| format!("cannot encode runtime classifier config: {error}"))?;
         self.put_meta_text(RUNTIME_CLASSIFIER_META_KEY, &encoded)
+    }
+
+    /// Persist normalized preserve prefixes so incremental refresh can verify
+    /// fold-boundary parity before mutating the store in place.
+    pub fn set_preserve_prefixes(&mut self, preserve_prefixes: &[PathBuf]) -> Result<(), String> {
+        let mut normalized: Vec<String> = preserve_prefixes
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        normalized.sort();
+        normalized.dedup();
+        let encoded = serde_json::to_string(&normalized)
+            .map_err(|error| format!("cannot encode preserve prefixes: {error}"))?;
+        self.put_meta_text(PRESERVE_PREFIXES_META_KEY, &encoded)
     }
 
     pub fn insert_entry(&mut self, entry: &StoredEntry<'_>) -> Result<(), String> {

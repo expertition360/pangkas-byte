@@ -217,10 +217,23 @@ impl ScanRegistry {
 
     pub fn record_changed_paths(&self, paths: Vec<PathBuf>) {
         let mut guard = self.lock_state();
-        if guard.latest.is_some() && !paths.is_empty() {
-            guard.pending_refresh_paths = Some(paths);
-        } else {
+        if guard.latest.is_none() || paths.is_empty() {
             guard.pending_refresh_paths = None;
+            return;
+        }
+        match guard.pending_refresh_paths.as_mut() {
+            Some(existing) => {
+                if existing.len().saturating_add(paths.len())
+                    > crate::scan::refresh::MAX_INCREMENTAL_REFRESH_PATHS
+                {
+                    guard.pending_refresh_paths = None;
+                } else {
+                    existing.extend(paths);
+                }
+            }
+            None => {
+                guard.pending_refresh_paths = Some(paths);
+            }
         }
     }
 
@@ -713,8 +726,8 @@ pub async fn refresh_scan_subtrees(
             }
         }
 
-        match refresh_store_subtrees(&store_path, &changed_paths, &options, &runtime_classifier)? {
-            SubtreeRefreshOutcome::Refreshed => {
+        match refresh_store_subtrees(&store_path, &changed_paths, &options, &runtime_classifier) {
+            Ok(SubtreeRefreshOutcome::Refreshed) => {
                 let new_scan_id = uuid::Uuid::new_v4().simple().to_string();
                 let session = StoredScan::new(new_scan_id.clone(), store_path.clone());
                 let authority = ScanAuthorization::from_store(new_scan_id.clone(), store_path);
@@ -730,7 +743,7 @@ pub async fn refresh_scan_subtrees(
                     cancelled: false,
                 }))
             }
-            SubtreeRefreshOutcome::NeedsFullRescan(_) => {
+            Ok(SubtreeRefreshOutcome::NeedsFullRescan(_)) => {
                 // Restore a fresh read pool over the untouched previous store
                 // until the caller triggers a full scan.
                 let restored_session = StoredScan::new(previous_scan_id, store_path);
@@ -738,6 +751,16 @@ pub async fn refresh_scan_subtrees(
                 guard.latest = Some(restored_session);
                 guard.pending_refresh_paths = None;
                 Ok(None)
+            }
+            Err(error) => {
+                // Restore the untouched previous store pool before returning
+                // so concurrent readers never observe a missing session while
+                // the caller falls back to a full scan.
+                let restored_session = StoredScan::new(previous_scan_id, store_path);
+                let mut guard = registry.lock_state();
+                guard.latest = Some(restored_session);
+                guard.pending_refresh_paths = None;
+                Err(error)
             }
         }
     })

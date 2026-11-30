@@ -20,7 +20,7 @@ use super::model::{
 use super::mounts::MountContext;
 use super::store::{
     execute_insert_entry, read_meta, sql_i64, INSERT_ENTRY_SQL, PADDED_U64_WIDTH,
-    RUNTIME_CLASSIFIER_META_KEY, STALE_SELECTION_RECEIPT_BYTES_KEY,
+    PRESERVE_PREFIXES_META_KEY, RUNTIME_CLASSIFIER_META_KEY, STALE_SELECTION_RECEIPT_BYTES_KEY,
     STALE_SELECTION_RECEIPT_COUNT_KEY, STALE_SELECTION_RECEIPT_FOLDERS_KEY,
     STALE_SELECTION_RECEIPT_VERSION, STALE_SELECTION_RECEIPT_VERSION_KEY, SUBTREE_MASK_VALID_KEY,
 };
@@ -615,6 +615,21 @@ fn load_and_validate_store_context(
         return Ok(None);
     }
 
+    let mut requested_prefixes: Vec<String> = options
+        .preserve_prefixes
+        .iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    requested_prefixes.sort();
+    requested_prefixes.dedup();
+    let stored_prefixes = match optional_meta_text(connection, PRESERVE_PREFIXES_META_KEY)? {
+        Some(encoded) => serde_json::from_str::<Vec<String>>(&encoded).ok(),
+        None => return Ok(None),
+    };
+    if stored_prefixes.as_ref() != Some(&requested_prefixes) {
+        return Ok(None);
+    }
+
     let stale_version = meta_u64(connection, STALE_SELECTION_RECEIPT_VERSION_KEY).unwrap_or(0);
     if stale_version != STALE_SELECTION_RECEIPT_VERSION {
         return Ok(None);
@@ -645,7 +660,16 @@ fn load_and_validate_store_context(
 fn normalize_changed_paths(target: &Path, raw: &[PathBuf]) -> Option<Vec<PathBuf>> {
     let mut normalized = Vec::with_capacity(raw.len());
     for path in raw {
-        let candidate = canonicalize_existing_path(path).unwrap_or_else(|_| path.clone());
+        // Never canonicalize the leaf path itself: if a restored entry is a
+        // symlink, following it would point at the symlink target instead of
+        // the symlink path inside `target`. Canonicalize only the parent
+        // directory and rejoin the leaf name.
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return None;
+        };
+        let candidate = canonicalize_existing_path(parent)
+            .map(|canonical_parent| canonical_parent.join(name))
+            .unwrap_or_else(|_| path.clone());
         if candidate == target || !candidate.starts_with(target) {
             return None;
         }
@@ -1819,6 +1843,116 @@ mod tests {
         fs::remove_file(&original).expect("delete original");
         let outcome = refresh_store_subtrees(&live_store, &[original], &opts, &runtime)
             .expect("refresh hardlink");
+        assert!(matches!(outcome, SubtreeRefreshOutcome::NeedsFullRescan(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn incremental_refresh_handles_deleted_and_restored_symlinks_without_following_leaf() {
+        use std::os::unix::fs::symlink;
+
+        let workspace = tempdir().expect("workspace");
+        let root = canonicalize_existing_path(workspace.path()).expect("canonical root");
+        let target_dir = root.join("real");
+        let links_dir = root.join(".npm");
+        fs::create_dir_all(&target_dir).expect("real dir");
+        fs::create_dir_all(&links_dir).expect("links dir");
+        let real_file = target_dir.join("target.bin");
+        fs::write(&real_file, vec![b't'; 2_048]).expect("write real");
+        let link_path = links_dir.join("alias.bin");
+        symlink(&real_file, &link_path).expect("create symlink");
+
+        let opts = test_opts(root.clone(), &root);
+        let runtime = RuntimeClassifierConfig::default();
+        let stores = tempdir().expect("stores");
+        let live_store = stores.path().join("symlink.sqlite");
+        let cancel = AtomicBool::new(false);
+        run_scan_to_store_with_runtime(
+            &opts,
+            runtime.clone(),
+            &cancel,
+            &mut |_| {},
+            &live_store,
+            StoreQuota::for_path(stores.path()).expect("quota"),
+        )
+        .expect("initial scan");
+
+        // Delete symlink, refresh incrementally.
+        fs::remove_file(&link_path).expect("remove symlink");
+        assert_eq!(
+            refresh_store_subtrees(
+                &live_store,
+                std::slice::from_ref(&link_path),
+                &opts,
+                &runtime,
+            )
+            .expect("refresh delete symlink"),
+            SubtreeRefreshOutcome::Refreshed
+        );
+        let authority = ScanAuthorization::from_store("refreshed".to_owned(), live_store.clone());
+        assert!(authority.item(&link_path).is_none());
+        assert!(authority.item(&real_file).is_some());
+
+        // Restore symlink pointing inside `root`, refresh incrementally — must
+        // update the symlink path itself and leave `real_file` untouched.
+        symlink(&real_file, &link_path).expect("recreate symlink");
+        assert_eq!(
+            refresh_store_subtrees(
+                &live_store,
+                std::slice::from_ref(&link_path),
+                &opts,
+                &runtime,
+            )
+            .expect("refresh restore symlink"),
+            SubtreeRefreshOutcome::Refreshed
+        );
+
+        let restored_link = authority
+            .item(&link_path)
+            .expect("restored symlink authorized");
+        authority
+            .validate_item_tree(&restored_link)
+            .expect("restored symlink validates");
+
+        let fresh_after_restore = stores.path().join("fresh-symlink.sqlite");
+        run_scan_to_store_with_runtime(
+            &opts,
+            runtime,
+            &cancel,
+            &mut |_| {},
+            &fresh_after_restore,
+            StoreQuota::for_path(stores.path()).expect("quota"),
+        )
+        .expect("fresh scan");
+        assert_stores_match(&live_store, &fresh_after_restore);
+    }
+
+    #[test]
+    fn incremental_refresh_declines_when_preserve_prefixes_change() {
+        let workspace = tempdir().expect("workspace");
+        let root = canonicalize_existing_path(workspace.path()).expect("canonical root");
+        let file = root.join("old.bin");
+        fs::write(&file, vec![b'x'; 2_000]).expect("write");
+
+        let opts = test_opts(root.clone(), &root);
+        let runtime = RuntimeClassifierConfig::default();
+        let stores = tempdir().expect("stores");
+        let live_store = stores.path().join("prefixes.sqlite");
+        let cancel = AtomicBool::new(false);
+        run_scan_to_store_with_runtime(
+            &opts,
+            runtime.clone(),
+            &cancel,
+            &mut |_| {},
+            &live_store,
+            StoreQuota::for_path(stores.path()).expect("quota"),
+        )
+        .expect("initial scan");
+
+        let mut changed_opts = opts.clone();
+        changed_opts.preserve_prefixes.push(root.join("extra"));
+        let outcome =
+            refresh_store_subtrees(&live_store, &[file], &changed_opts, &runtime).expect("refresh");
         assert!(matches!(outcome, SubtreeRefreshOutcome::NeedsFullRescan(_)));
     }
 }

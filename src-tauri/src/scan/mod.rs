@@ -498,6 +498,7 @@ impl ScanSink for StoreSink {
         )?;
         self.store
             .set_runtime_classifier_config(&self.runtime_classifier)?;
+        self.store.set_preserve_prefixes(&opts.preserve_prefixes)?;
         self.classifier = Some(Arc::new(Classifier::with_runtime_config(
             &opts.home_path,
             platform,
@@ -1039,9 +1040,10 @@ impl HardlinkCoordinator {
                 return Ok(false);
             } else if guard.seen.len() < MAX_IN_MEMORY_HARDLINKS {
                 guard.seen.insert((device, inode));
-                drop(guard);
-                // Persist asynchronously so the SQLite hardlink table stays
-                // complete without blocking the scanning worker.
+                // Enqueue RecordHardlink while still holding `guard` so every
+                // in-memory insert enters the FIFO channel strictly before any
+                // subsequent thread can set `guard.spilled = true` and issue
+                // `RegisterHardlinkSync`.
                 if sender
                     .send(WriterMessage::RecordHardlink {
                         platform: self.platform,

@@ -755,7 +755,8 @@ impl Classifier {
             && starts_with_segments(&absolute_segments, &self.home_segments);
         let is_home_ancestor = !self.home_segments.is_empty()
             && absolute_segments.len() < self.home_segments.len()
-            && starts_with_segments(&self.home_segments, &absolute_segments);
+            && (absolute_segments.is_empty()
+                || starts_with_segments(&self.home_segments, &absolute_segments));
         let home_relative = if is_under_home {
             &absolute_segments[self.home_segments.len()..]
         } else {

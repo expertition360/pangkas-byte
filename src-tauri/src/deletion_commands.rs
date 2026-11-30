@@ -411,9 +411,7 @@ impl ChangedPathTracker {
     }
 
     fn observe_batch(&mut self, batch: &BatchReport) {
-        if batch.failure_count != batch.retryable_failures
-            || batch.succeeded_count != batch.succeeded.len()
-        {
+        if batch.failure_count > 0 || batch.succeeded_count != batch.succeeded.len() {
             self.overflowed = true;
             return;
         }
