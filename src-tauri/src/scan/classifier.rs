@@ -5,13 +5,15 @@
 //! so a native query cannot drift from the UI's result receipts.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 const DAY_SECS: i128 = 86_400;
 const DEFAULT_RULE_PACK_JSON: &str = include_str!("../../../src/domain/rule-pack-v1.json");
 static DEFAULT_RULE_PACK: OnceLock<RulePack> = OnceLock::new();
 
-fn embedded_rule_pack() -> &'static RulePack {
+pub(crate) fn embedded_rule_pack() -> &'static RulePack {
     DEFAULT_RULE_PACK.get_or_init(|| {
         serde_json::from_str(DEFAULT_RULE_PACK_JSON)
             .expect("embedded classifier rule pack must be valid JSON")
@@ -20,36 +22,293 @@ fn embedded_rule_pack() -> &'static RulePack {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RulePack {
-    promotion_threshold: f64,
-    signal_weights: SignalWeights,
-    categories: Vec<RuleCategory>,
-    protected_home_relative: Vec<String>,
-    protected_system_absolute: Vec<String>,
-    cloud_sync_prefixes: Vec<String>,
-    extension_families: Vec<String>,
+pub(crate) struct RulePack {
+    pub(crate) version: u8,
+    pub(crate) promotion_threshold: f64,
+    pub(crate) signal_weights: SignalWeights,
+    pub(crate) categories: Vec<RuleCategory>,
+    #[serde(default)]
+    pub(crate) temp_cache_absolute: Vec<String>,
+    #[serde(default)]
+    pub(crate) temp_cache_home_relative: Vec<String>,
+    pub(crate) protected_home_relative: Vec<String>,
+    pub(crate) protected_system_absolute: Vec<String>,
+    pub(crate) cloud_sync_prefixes: Vec<String>,
+    pub(crate) extension_families: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SignalWeights {
-    category_match: f64,
-    location_cache: f64,
-    location_user_content: f64,
-    age_saturating: f64,
-    extension_family: f64,
-    size_boost_in_cache: f64,
+pub(crate) struct SignalWeights {
+    pub(crate) category_match: f64,
+    pub(crate) location_cache: f64,
+    pub(crate) location_user_content: f64,
+    pub(crate) age_saturating: f64,
+    pub(crate) extension_family: f64,
+    pub(crate) size_boost_in_cache: f64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RuleCategory {
-    id: String,
-    label: String,
-    rating: String,
-    cost_line: String,
-    home_relative_paths: Vec<String>,
-    owner_process_names: Vec<String>,
+pub(crate) struct RuleCategory {
+    pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) rating: String,
+    pub(crate) cost_line: String,
+    pub(crate) home_relative_paths: Vec<String>,
+    #[serde(default)]
+    pub(crate) system_absolute_paths: Vec<String>,
+    pub(crate) owner_process_names: Vec<String>,
+}
+
+/// Runtime environment overrides and live owner-process snapshot captured at
+/// scan start (or deletion policy load) so classification and cleanup agree
+/// without polling OS state per file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeClassifierConfig {
+    /// Additional `(category_id, absolute_path)` bindings from environment
+    /// overrides (e.g. `NPM_CONFIG_CACHE`, `CARGO_HOME`, `GOCACHE`).
+    #[serde(default)]
+    pub category_absolute_overrides: Vec<(String, String)>,
+    /// Additional absolute temp/cache roots (e.g. `XDG_CACHE_HOME`, `TMPDIR`).
+    #[serde(default)]
+    pub extra_temp_cache_absolute: Vec<String>,
+    /// Owner process names observed running at scan start.
+    #[serde(default)]
+    pub running_owners: Vec<String>,
+}
+
+impl RuntimeClassifierConfig {
+    pub fn is_empty(&self) -> bool {
+        self.category_absolute_overrides.is_empty()
+            && self.extra_temp_cache_absolute.is_empty()
+            && self.running_owners.is_empty()
+    }
+
+    /// Resolve environment-variable cache/temp overrides using a caller-supplied
+    /// lookup function (deterministic in unit tests).
+    pub fn from_env_with_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let mut config = Self::default();
+        let mut push_category = |category_id: &str, raw: String| {
+            let trimmed = raw.trim();
+            if is_absolute_rule_path(trimmed) {
+                let value = trimmed.to_owned();
+                let entry = (category_id.to_owned(), value);
+                if !config.category_absolute_overrides.contains(&entry) {
+                    config.category_absolute_overrides.push(entry);
+                }
+            }
+        };
+        let mut push_temp_cache = |raw: String| {
+            let trimmed = raw.trim();
+            if is_absolute_rule_path(trimmed) {
+                let value = trimmed.to_owned();
+                if !config.extra_temp_cache_absolute.contains(&value) {
+                    config.extra_temp_cache_absolute.push(value);
+                }
+            }
+        };
+
+        if let Some(value) = lookup("NPM_CONFIG_CACHE") {
+            push_category("npm-cache", value);
+        }
+        if let Some(value) = lookup("PIP_CACHE_DIR") {
+            push_category("pip-cache", value);
+        }
+        if let Some(value) = lookup("UV_CACHE_DIR") {
+            push_category("uv-cache", value);
+        }
+        if let Some(value) = lookup("BUN_INSTALL_CACHE_DIR") {
+            push_category("bun-cache", value);
+        }
+        if let Some(value) = lookup("HOMEBREW_CACHE") {
+            push_category("homebrew-cache", value);
+        }
+        if let Some(value) = lookup("GOCACHE") {
+            push_category("go-build-cache", value);
+        }
+        if let Some(value) = lookup("GOMODCACHE") {
+            push_category("go-mod-cache", value);
+        } else if let Some(gopath) = lookup("GOPATH") {
+            if let Some(first) = first_env_path_entry(&gopath) {
+                push_category("go-mod-cache", join_rule_subpath(first, "pkg/mod"));
+            }
+        }
+        if let Some(cargo_home) = lookup("CARGO_HOME") {
+            if is_absolute_rule_path(cargo_home.trim()) {
+                let base = cargo_home.trim();
+                push_category(
+                    "cargo-registry-cache",
+                    join_rule_subpath(base, "registry/cache"),
+                );
+                push_category(
+                    "cargo-registry-cache",
+                    join_rule_subpath(base, "registry/src"),
+                );
+                push_category("cargo-git-cache", join_rule_subpath(base, "git"));
+            }
+        }
+        if let Some(gradle_home) = lookup("GRADLE_USER_HOME") {
+            if is_absolute_rule_path(gradle_home.trim()) {
+                let base = gradle_home.trim();
+                push_category("gradle-cache", join_rule_subpath(base, "caches"));
+                push_category("gradle-cache", join_rule_subpath(base, "wrapper/dists"));
+                push_category("gradle-cache", join_rule_subpath(base, "daemon"));
+            }
+        }
+        if let Some(xdg_cache) = lookup("XDG_CACHE_HOME") {
+            if is_absolute_rule_path(xdg_cache.trim()) {
+                let base = xdg_cache.trim().to_owned();
+                push_temp_cache(base.clone());
+                push_category("pip-cache", join_rule_subpath(&base, "pip"));
+                push_category("uv-cache", join_rule_subpath(&base, "uv"));
+                push_category("yarn-cache", join_rule_subpath(&base, "yarn"));
+                push_category("go-build-cache", join_rule_subpath(&base, "go-build"));
+                push_category("homebrew-cache", join_rule_subpath(&base, "Homebrew"));
+                push_category(
+                    "browser-chromium-cache",
+                    join_rule_subpath(&base, "google-chrome"),
+                );
+                push_category(
+                    "browser-firefox-cache",
+                    join_rule_subpath(&base, "mozilla/firefox"),
+                );
+                push_category("thumbnail-caches", join_rule_subpath(&base, "thumbnails"));
+            }
+        }
+        for key in ["TMPDIR", "TEMP", "TMP"] {
+            if let Some(value) = lookup(key) {
+                push_temp_cache(value);
+            }
+        }
+        config
+    }
+
+    /// Resolve host environment-variable cache/temp overrides (including
+    /// canonicalized symlink targets when those paths exist on disk).
+    pub fn from_host_env() -> Self {
+        let mut config = Self::from_env_with_lookup(|key| std::env::var(key).ok());
+        let mut extra_categories = Vec::new();
+        for (id, raw) in &config.category_absolute_overrides {
+            if let Ok(canonical) = crate::scan::authority::canonicalize_existing_path(Path::new(raw))
+            {
+                let canonical_str = canonical.to_string_lossy().into_owned();
+                if canonical_str != *raw {
+                    extra_categories.push((id.clone(), canonical_str));
+                }
+            }
+        }
+        for entry in extra_categories {
+            if !config.category_absolute_overrides.contains(&entry) {
+                config.category_absolute_overrides.push(entry);
+            }
+        }
+        let mut extra_temps = Vec::new();
+        for raw in &config.extra_temp_cache_absolute {
+            if let Ok(canonical) = crate::scan::authority::canonicalize_existing_path(Path::new(raw))
+            {
+                let canonical_str = canonical.to_string_lossy().into_owned();
+                if canonical_str != *raw {
+                    extra_temps.push(canonical_str);
+                }
+            }
+        }
+        for entry in extra_temps {
+            if !config.extra_temp_cache_absolute.contains(&entry) {
+                config.extra_temp_cache_absolute.push(entry);
+            }
+        }
+        config
+    }
+
+    /// Resolve host environment overrides and snapshot currently running owner
+    /// processes once for a production scan.
+    pub fn detect_host() -> Self {
+        let mut config = Self::from_host_env();
+        let owner_names = all_owner_process_names();
+        if !owner_names.is_empty() {
+            use crate::deletion::ports::OwnerProbe as _;
+            let probe = crate::deletion::os::OsOwnerProbe;
+            if let Ok(running) = probe.running(&owner_names) {
+                let mut sorted: Vec<String> = running.into_iter().collect();
+                sorted.sort();
+                config.running_owners = sorted;
+            }
+        }
+        config
+    }
+
+    /// Category override paths that should cross the scan's notability fold.
+    pub fn preserve_prefixes(&self) -> Vec<PathBuf> {
+        let mut seen = HashSet::new();
+        let mut prefixes = Vec::new();
+        for (_, raw) in &self.category_absolute_overrides {
+            if seen.insert(raw.clone()) {
+                prefixes.push(PathBuf::from(raw));
+            }
+        }
+        prefixes
+    }
+}
+
+fn is_absolute_rule_path(raw: &str) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    let bytes = raw.as_bytes();
+    if bytes[0] == b'/' || raw.starts_with(r"\\") {
+        return true;
+    }
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn first_env_path_entry(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let sep = if trimmed.contains(';') || is_windows_drive_prefix(trimmed) {
+        ';'
+    } else {
+        ':'
+    };
+    trimmed
+        .split(sep)
+        .map(str::trim)
+        .find(|entry| is_absolute_rule_path(entry))
+}
+
+fn is_windows_drive_prefix(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn join_rule_subpath(base: &str, relative: &str) -> String {
+    let sep = if base.contains('\\') && !base.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    let trimmed = base.trim_end_matches(['/', '\\']);
+    let rel = relative.replace('/', &sep.to_string());
+    format!("{trimmed}{sep}{rel}")
+}
+
+fn all_owner_process_names() -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut names = Vec::new();
+    for category in &embedded_rule_pack().categories {
+        for owner in &category.owner_process_names {
+            if seen.insert(owner.clone()) {
+                names.push(owner.clone());
+            }
+        }
+    }
+    names
 }
 
 /// Flags that are independent of the action verdict.
@@ -116,6 +375,7 @@ pub(crate) struct DirClassContext {
     in_system_zone: bool,
     in_home_protected_zone: bool,
     in_cloud_sync: bool,
+    in_temp_cache_zone: bool,
     has_parent_traversal: bool,
     needs_child_reeval: bool,
     at_multi_cloud_prefix: bool,
@@ -163,6 +423,12 @@ pub struct Classifier {
     pack: RulePack,
     home_segments: Vec<String>,
     category_paths: Vec<Vec<Vec<String>>>,
+    category_system_paths: Vec<Vec<Vec<String>>>,
+    category_override_paths: Vec<Vec<Vec<String>>>,
+    category_running_owners: Vec<Vec<String>>,
+    temp_cache_system_paths: Vec<Vec<String>>,
+    temp_cache_override_paths: Vec<Vec<String>>,
+    temp_cache_home_paths: Vec<Vec<String>>,
     protected_home_paths: Vec<Vec<String>>,
     protected_system_paths: Vec<Vec<String>>,
     cloud_sync_paths: Vec<Vec<String>>,
@@ -182,6 +448,26 @@ impl Classifier {
         stale_secs: u64,
         large_bytes: u64,
     ) -> Self {
+        Self::with_runtime_config(
+            home_path,
+            platform,
+            now_epoch_secs,
+            stale_secs,
+            large_bytes,
+            &RuntimeClassifierConfig::default(),
+        )
+    }
+
+    /// Create a classifier with explicit runtime environment overrides and a
+    /// snapshot of running owner processes.
+    pub fn with_runtime_config(
+        home_path: impl AsRef<str>,
+        platform: impl AsRef<str>,
+        now_epoch_secs: u64,
+        stale_secs: u64,
+        large_bytes: u64,
+        runtime: &RuntimeClassifierConfig,
+    ) -> Self {
         let pack = embedded_rule_pack().clone();
         let home_path = home_path.as_ref().to_owned();
         let platform = platform.as_ref().to_owned();
@@ -195,8 +481,75 @@ impl Classifier {
                     .home_relative_paths
                     .iter()
                     .map(|path| segments_of(path, true))
+                    .filter(|segments| !segments.is_empty())
                     .collect()
             })
+            .collect();
+        let category_system_paths = pack
+            .categories
+            .iter()
+            .map(|category| {
+                category
+                    .system_absolute_paths
+                    .iter()
+                    .map(|path| segments_of(path, true))
+                    .filter(|segments| !segments.is_empty())
+                    .collect()
+            })
+            .collect();
+        let category_override_paths = pack
+            .categories
+            .iter()
+            .map(|category| {
+                runtime
+                    .category_absolute_overrides
+                    .iter()
+                    .filter(|(id, _)| id == &category.id)
+                    .map(|(_, path)| segments_of(path, true))
+                    .filter(|segments| !segments.is_empty())
+                    .collect()
+            })
+            .collect();
+        let running_set: HashSet<String> = runtime
+            .running_owners
+            .iter()
+            .map(|name| normalize_process_name(name))
+            .collect();
+        let category_running_owners = pack
+            .categories
+            .iter()
+            .map(|category| {
+                if running_set.is_empty() || category.owner_process_names.is_empty() {
+                    return Vec::new();
+                }
+                let mut seen = HashSet::new();
+                let mut matched = Vec::new();
+                for owner in &category.owner_process_names {
+                    let normalized = normalize_process_name(owner);
+                    if running_set.contains(&normalized) && seen.insert(normalized) {
+                        matched.push(owner.clone());
+                    }
+                }
+                matched
+            })
+            .collect();
+        let temp_cache_system_paths = pack
+            .temp_cache_absolute
+            .iter()
+            .map(|path| segments_of(path, true))
+            .filter(|segments| !segments.is_empty())
+            .collect();
+        let temp_cache_override_paths = runtime
+            .extra_temp_cache_absolute
+            .iter()
+            .map(|path| segments_of(path, true))
+            .filter(|segments| !segments.is_empty())
+            .collect();
+        let temp_cache_home_paths = pack
+            .temp_cache_home_relative
+            .iter()
+            .map(|path| segments_of(path, true))
+            .filter(|segments| !segments.is_empty())
             .collect();
         let protected_home_paths = pack
             .protected_home_relative
@@ -238,6 +591,12 @@ impl Classifier {
             pack,
             home_segments,
             category_paths,
+            category_system_paths,
+            category_override_paths,
+            category_running_owners,
+            temp_cache_system_paths,
+            temp_cache_override_paths,
+            temp_cache_home_paths,
             protected_home_paths,
             protected_system_paths,
             cloud_sync_paths,
@@ -331,6 +690,12 @@ impl Classifier {
         if evaluation.zones.in_cloud_sync {
             vetoes.push("inside a synced folder, so deletion spreads everywhere".to_owned());
         }
+        if !evaluation.running_owners.is_empty() {
+            vetoes.push(format!(
+                "owning application is running: {}",
+                evaluation.running_owners.join(", ")
+            ));
+        }
 
         let flags = Flags {
             large: evaluation.large,
@@ -409,7 +774,16 @@ impl Classifier {
             &lowered_absolute
         };
 
-        let category_index = match_category_index(home_relative_lowered, &self.category_paths);
+        let system_segments_lowered =
+            system_comparable_segments(absolute_segments_lowered, &self.platform);
+        let category_index = match_category_index(
+            home_relative_lowered,
+            system_segments_lowered,
+            absolute_segments_lowered,
+            &self.category_paths,
+            &self.category_system_paths,
+            &self.category_override_paths,
+        );
         let system_segments = system_comparable_segments(&absolute_segments, &self.platform);
         let zones = check_zones(
             system_segments,
@@ -421,6 +795,13 @@ impl Classifier {
             &self.protected_home_paths,
             &self.cloud_sync_paths,
         );
+        let in_temp_cache_zone = !zones.in_home_protected_zone
+            && self.is_in_temp_cache_zone(
+                system_segments_lowered,
+                absolute_segments_lowered,
+                home_relative_lowered,
+                is_under_home,
+            );
 
         let needs_system = !zones.in_system_zone
             && self
@@ -433,13 +814,38 @@ impl Classifier {
                 .protected_home_paths
                 .iter()
                 .any(|zone| is_strict_segment_prefix(home_relative, zone));
-        let needs_category = is_under_home
-            && category_index.is_none()
-            && self.category_paths.iter().any(|paths| {
-                paths
+        let needs_category = category_index.is_none()
+            && ((is_under_home
+                && self.category_paths.iter().any(|paths| {
+                    paths
+                        .iter()
+                        .any(|prefix| is_strict_segment_prefix(home_relative_lowered, prefix))
+                }))
+                || self.category_system_paths.iter().any(|paths| {
+                    paths
+                        .iter()
+                        .any(|prefix| is_strict_segment_prefix(system_segments_lowered, prefix))
+                })
+                || self.category_override_paths.iter().any(|paths| {
+                    paths
+                        .iter()
+                        .any(|prefix| is_strict_segment_prefix(absolute_segments_lowered, prefix))
+                }));
+        let needs_temp_cache = !in_temp_cache_zone
+            && !zones.in_home_protected_zone
+            && (self
+                .temp_cache_system_paths
+                .iter()
+                .any(|zone| is_strict_segment_prefix(system_segments_lowered, zone))
+                || self
+                    .temp_cache_override_paths
                     .iter()
-                    .any(|prefix| is_strict_segment_prefix(home_relative_lowered, prefix))
-            });
+                    .any(|zone| is_strict_segment_prefix(absolute_segments_lowered, zone))
+                || (is_under_home
+                    && self
+                        .temp_cache_home_paths
+                        .iter()
+                        .any(|zone| is_strict_segment_prefix(home_relative_lowered, zone))));
         let at_multi_cloud_prefix = !zones.in_cloud_sync
             && has_trailing_cloud_prefix(absolute_segments_lowered, &self.cloud_sync_paths);
 
@@ -448,11 +854,13 @@ impl Classifier {
             in_system_zone: zones.in_system_zone,
             in_home_protected_zone: zones.in_home_protected_zone,
             in_cloud_sync: zones.in_cloud_sync,
+            in_temp_cache_zone,
             has_parent_traversal,
             needs_child_reeval: is_home_ancestor
                 || needs_system
                 || needs_home_zone
-                || needs_category,
+                || needs_category
+                || needs_temp_cache,
             at_multi_cloud_prefix,
         }
     }
@@ -497,6 +905,7 @@ impl Classifier {
                 in_home_protected_zone: dir_ctx.in_home_protected_zone,
                 in_cloud_sync: dir_ctx.in_cloud_sync,
             },
+            dir_ctx.in_temp_cache_zone,
             dir_ctx.has_parent_traversal,
             "",
             logical_bytes,
@@ -533,12 +942,34 @@ impl Classifier {
                 in_home_protected_zone: parent.in_home_protected_zone,
                 in_cloud_sync,
             },
+            parent.in_temp_cache_zone,
             parent.has_parent_traversal,
             file_name,
             logical_bytes,
             modified_time,
             false,
         )
+    }
+
+    fn is_in_temp_cache_zone(
+        &self,
+        system_segments_lowered: &[String],
+        absolute_segments_lowered: &[String],
+        home_relative_lowered: &[String],
+        is_under_home: bool,
+    ) -> bool {
+        self.temp_cache_system_paths
+            .iter()
+            .any(|zone| starts_with_segments(system_segments_lowered, zone))
+            || self
+                .temp_cache_override_paths
+                .iter()
+                .any(|zone| starts_with_segments(absolute_segments_lowered, zone))
+            || (is_under_home
+                && self
+                    .temp_cache_home_paths
+                    .iter()
+                    .any(|zone| starts_with_segments(home_relative_lowered, zone)))
     }
 
     fn matches_single_cloud_name(&self, name: &str) -> bool {
@@ -558,6 +989,7 @@ impl Classifier {
         &self,
         category_index: Option<usize>,
         zones: ZoneCheckResult,
+        in_temp_cache_zone: bool,
         has_parent_traversal: bool,
         file_name: &str,
         logical_bytes: u64,
@@ -571,10 +1003,13 @@ impl Classifier {
         let large = logical_bytes >= self.large_bytes;
         let stale = age_secs.is_some_and(|secs| secs >= u128::from(self.stale_secs));
         let is_risky_or_caution = category.is_some_and(|item| item.rating != "safe");
+        let owner_running =
+            category_index.is_some_and(|index| !self.category_running_owners[index].is_empty());
         if has_parent_traversal
             || zones.in_system_zone
             || zones.in_home_protected_zone
             || zones.in_cloud_sync
+            || owner_running
             || is_risky_or_caution
         {
             return ClassificationIndex {
@@ -587,7 +1022,7 @@ impl Classifier {
         let cache_temp_by_category = category.is_some_and(|item| item.rating != "risky");
         let location_class = if zones.in_home_protected_zone {
             LocationClass::UserContent
-        } else if cache_temp_by_category {
+        } else if cache_temp_by_category || in_temp_cache_zone {
             LocationClass::CacheTemp
         } else {
             LocationClass::Other
@@ -664,11 +1099,20 @@ impl Classifier {
             &lowered_absolute
         };
 
-        let category = match_category(
+        let system_segments_lowered =
+            system_comparable_segments(absolute_segments_lowered, &self.platform);
+        let category_index = match_category_index(
             home_relative_lowered,
-            &self.pack.categories,
+            system_segments_lowered,
+            absolute_segments_lowered,
             &self.category_paths,
+            &self.category_system_paths,
+            &self.category_override_paths,
         );
+        let category = category_index.map(|index| &self.pack.categories[index]);
+        let running_owners: &[String] = category_index
+            .map(|index| self.category_running_owners[index].as_slice())
+            .unwrap_or(&[]);
         let system_segments = system_comparable_segments(&absolute_segments, &self.platform);
         let zones = check_zones(
             system_segments,
@@ -680,6 +1124,13 @@ impl Classifier {
             &self.protected_home_paths,
             &self.cloud_sync_paths,
         );
+        let in_temp_cache_zone = !zones.in_home_protected_zone
+            && self.is_in_temp_cache_zone(
+                system_segments_lowered,
+                absolute_segments_lowered,
+                home_relative_lowered,
+                is_under_home,
+            );
         let age_secs = modified_time.map(|modified| {
             (i128::from(self.now_epoch_secs) - i128::from(modified)).max(0) as u128
         });
@@ -687,7 +1138,7 @@ impl Classifier {
         let cache_temp_by_category = category.is_some_and(|item| item.rating != "risky");
         let location_class = if zones.in_home_protected_zone {
             LocationClass::UserContent
-        } else if cache_temp_by_category {
+        } else if cache_temp_by_category || in_temp_cache_zone {
             LocationClass::CacheTemp
         } else {
             LocationClass::Other
@@ -736,11 +1187,13 @@ impl Classifier {
             && !zones.in_system_zone
             && !zones.in_home_protected_zone
             && !zones.in_cloud_sync
+            && running_owners.is_empty()
             && !is_risky_or_caution
             && score >= self.pack.promotion_threshold;
 
         ClassificationEvaluation {
             category,
+            running_owners,
             zones,
             has_parent_traversal,
             age_days,
@@ -836,6 +1289,7 @@ impl Classifier {
 
 struct ClassificationEvaluation<'a> {
     category: Option<&'a RuleCategory>,
+    running_owners: &'a [String],
     zones: ZoneCheckResult,
     has_parent_traversal: bool,
     age_days: Option<u64>,
@@ -965,7 +1419,16 @@ fn starts_with_cloud_segments(segments_lower: &[String], prefix: &[String]) -> b
             .all(|(index, expected)| matches_cloud_segment(&segments_lower[index], expected))
 }
 
-fn contains_cloud_run(hay: &[String], needle: &[String]) -> bool {
+pub(crate) fn path_segments_lower(path: &Path) -> Vec<String> {
+    segments_of(&path.to_string_lossy(), true)
+}
+
+pub(crate) fn normalize_process_name(name: &str) -> String {
+    let lower = name.to_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
+}
+
+pub(crate) fn contains_cloud_run(hay: &[String], needle: &[String]) -> bool {
     if hay.len() < needle.len() || needle.is_empty() {
         return false;
     }
@@ -1038,11 +1501,25 @@ fn has_trailing_cloud_prefix(segments_lower: &[String], cloud_sync_paths: &[Vec<
 
 fn match_category_index(
     home_relative_lowered: &[String],
+    system_segments_lowered: &[String],
+    absolute_segments_lowered: &[String],
     category_paths: &[Vec<Vec<String>>],
+    category_system_paths: &[Vec<Vec<String>>],
+    category_override_paths: &[Vec<Vec<String>>],
 ) -> Option<usize> {
-    for (index, paths) in category_paths.iter().enumerate() {
-        for prefix in paths {
+    for index in 0..category_paths.len() {
+        for prefix in &category_paths[index] {
             if starts_with_segments(home_relative_lowered, prefix) {
+                return Some(index);
+            }
+        }
+        for prefix in &category_system_paths[index] {
+            if starts_with_segments(system_segments_lowered, prefix) {
+                return Some(index);
+            }
+        }
+        for prefix in &category_override_paths[index] {
+            if starts_with_segments(absolute_segments_lowered, prefix) {
                 return Some(index);
             }
         }
@@ -1056,14 +1533,6 @@ fn extension_slice(file_name: &str) -> Option<&str> {
         return None;
     }
     Some(&file_name[dot + 1..])
-}
-
-fn match_category<'a>(
-    home_relative_lowered: &[String],
-    categories: &'a [RuleCategory],
-    category_paths: &[Vec<Vec<String>>],
-) -> Option<&'a RuleCategory> {
-    match_category_index(home_relative_lowered, category_paths).map(|index| &categories[index])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1432,7 +1901,11 @@ mod tests {
                     ("/Users/ada/.npm/OneDrive - Corp/sub", "blob.tmp"),
                     ("/Users/ada/Library/CloudStorage", "file.tmp"),
                     ("/Users/ada/Library/Caches/pip/http", "wheel.cache"),
+                    ("/Users/ada/Library/Caches/UnknownApp/sub", "stale.tmp"),
+                    ("/tmp/unknown-tool/sub", "stale.log"),
                     ("/Users/ada/Documents/sub", "note.tmp"),
+                    ("/Users/ada/Videos/sub", "clip.tmp"),
+                    ("/Users/ada/.config/app", "settings.log"),
                     ("/Users/ada/Projects/app/node_modules", "index.js"),
                     ("/Users/ada/Projects/Library/CloudStorage", "synced.bin"),
                     ("/Users/ada/.npm", r"weird\..\name.tmp"),
@@ -1445,7 +1918,11 @@ mod tests {
                 vec![
                     ("/home/ada/.npm/sub", "blob.cache"),
                     ("/home/ada/.cache/pip/http", "pkg.tmp"),
+                    ("/home/ada/.cache/unknown/sub", "dump.tmp"),
+                    ("/var/lib/systemd/coredump", "core.app"),
+                    ("/tmp/scratch", "old.bak"),
                     ("/home/ada/Documents", "file.txt"),
+                    ("/home/ada/.local/share/Trash/files", "deleted.tmp"),
                     ("/home/ada/Dropbox (Work)/sub", "doc.log"),
                     ("/var/lib/apt", "list.tmp"),
                 ],
@@ -1455,13 +1932,39 @@ mod tests {
                 r"C:\Users\Ada",
                 vec![
                     (r"C:\Users\Ada\.npm\sub", "blob.tmp"),
+                    (r"C:\Users\Ada\AppData\Local\npm-cache\sub", "tar.cache"),
                     (r"C:\Users\Ada\AppData\Local\pip\Cache\sub", "wheel.cache"),
+                    (r"C:\Users\Ada\AppData\Local\Temp\unknown", "old.tmp"),
+                    (r"C:\Users\Ada\AppData\Roaming\App", "state.log"),
                     (r"C:\Users\Ada\OneDrive - Acme\sub", "sheet.tmp"),
                     (r"C:\Windows\Temp", "a.tmp"),
                 ],
             ),
         ] {
-            let cls = Classifier::new(home, platform, NOW, 90 * DAY as u64, LARGE);
+            let runtime = RuntimeClassifierConfig {
+                category_absolute_overrides: vec![(
+                    "npm-cache".to_owned(),
+                    if platform == "win32" {
+                        r"D:\custom-npm".to_owned()
+                    } else {
+                        "/opt/custom-npm".to_owned()
+                    },
+                )],
+                extra_temp_cache_absolute: vec![if platform == "win32" {
+                    r"D:\custom-temp".to_owned()
+                } else {
+                    "/opt/custom-temp".to_owned()
+                }],
+                running_owners: vec!["Google Chrome".to_owned()],
+            };
+            let cls = Classifier::with_runtime_config(
+                home,
+                platform,
+                NOW,
+                90 * DAY as u64,
+                LARGE,
+                &runtime,
+            );
             let sep = if platform == "win32" { '\\' } else { '/' };
             for (dir_path, file_name) in paths {
                 // Walk ancestor directories step by step via child_dir_context.
@@ -1508,5 +2011,123 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn heuristic_temp_cache_scoring_and_runtime_overrides_work_end_to_end() {
+        let mac = classifier("darwin");
+        let stale_tmp = mac.classify(
+            "/tmp/unknown-tool/dump.tmp",
+            60 * 1024 * 1024,
+            Some(NOW as i64 - 45 * DAY),
+            false,
+        );
+        assert!(stale_tmp.category.is_none());
+        assert_eq!(stale_tmp.verdict, "safe");
+        assert!(stale_tmp.signals.iter().any(|s| s.id == "location"));
+        assert!(stale_tmp.signals.iter().any(|s| s.id == "extension"));
+        assert_index_matches_receipt(
+            &mac,
+            "/tmp/unknown-tool/dump.tmp",
+            60 * 1024 * 1024,
+            Some(NOW as i64 - 45 * DAY),
+            false,
+        );
+
+        let fresh_tmp = mac.classify(
+            "/tmp/unknown-tool/active.tmp",
+            60 * 1024 * 1024,
+            Some(NOW as i64 - 3_600),
+            false,
+        );
+        assert_eq!(fresh_tmp.verdict, "review");
+
+        let linux = Classifier::new("/home/ada", "linux", NOW, 90 * DAY as u64, LARGE);
+        let coredump = linux.classify(
+            "/var/lib/systemd/coredump/core.app.zst",
+            50 * 1024 * 1024,
+            Some(NOW as i64 - 100 * DAY),
+            false,
+        );
+        assert_eq!(
+            coredump.category.as_ref().map(|c| c.id.as_str()),
+            Some("crash-reports")
+        );
+        assert_eq!(coredump.verdict, "review");
+
+        // Runtime env overrides + running-owner veto.
+        let mut runtime = RuntimeClassifierConfig::from_env_with_lookup(|key| match key {
+            "NPM_CONFIG_CACHE" => Some("/opt/shared-npm".to_owned()),
+            "CARGO_HOME" => Some("/opt/cargo".to_owned()),
+            "GOPATH" => Some("/opt/go:/other/go".to_owned()),
+            "XDG_CACHE_HOME" => Some("/opt/xdg-cache".to_owned()),
+            "TMPDIR" => Some("relative/ignored".to_owned()),
+            _ => None,
+        });
+        runtime.running_owners = vec!["Google Chrome".to_owned(), "chrome.exe".to_owned()];
+
+        assert!(runtime
+            .category_absolute_overrides
+            .contains(&("npm-cache".to_owned(), "/opt/shared-npm".to_owned())));
+        assert!(runtime.category_absolute_overrides.contains(&(
+            "cargo-registry-cache".to_owned(),
+            "/opt/cargo/registry/cache".to_owned()
+        )));
+        assert!(runtime
+            .category_absolute_overrides
+            .contains(&("go-mod-cache".to_owned(), "/opt/go/pkg/mod".to_owned())));
+        assert!(runtime
+            .extra_temp_cache_absolute
+            .contains(&"/opt/xdg-cache".to_owned()));
+        assert!(!runtime
+            .extra_temp_cache_absolute
+            .iter()
+            .any(|p| p.contains("relative")));
+
+        let custom = Classifier::with_runtime_config(
+            "/Users/ada",
+            "darwin",
+            NOW,
+            90 * DAY as u64,
+            LARGE,
+            &runtime,
+        );
+        let overridden_npm = custom.classify(
+            "/opt/shared-npm/_cacache/index.json",
+            12,
+            Some(NOW as i64 - 3_600),
+            false,
+        );
+        assert_eq!(overridden_npm.verdict, "safe");
+        assert_eq!(
+            overridden_npm.category.as_ref().map(|c| c.id.as_str()),
+            Some("npm-cache")
+        );
+        assert_index_matches_receipt(
+            &custom,
+            "/opt/shared-npm/_cacache/index.json",
+            12,
+            Some(NOW as i64 - 3_600),
+            false,
+        );
+
+        let chrome_running = custom.classify(
+            "/Users/ada/Library/Caches/Google/Chrome/Default/Cache/f_001",
+            12,
+            Some(NOW as i64 - 3_600),
+            false,
+        );
+        assert_eq!(chrome_running.verdict, "review");
+        assert!(chrome_running
+            .vetoes
+            .iter()
+            .any(|v| v == "owning application is running: Google Chrome, chrome"));
+        assert_index_matches_receipt(
+            &custom,
+            "/Users/ada/Library/Caches/Google/Chrome/Default/Cache/f_001",
+            12,
+            Some(NOW as i64 - 3_600),
+            false,
+        );
     }
 }

@@ -237,6 +237,10 @@ function categoryPreservePrefixes(info: SystemInfo, target: string): string[] {
       const absolute = `${home}${separator}${relative}`
       if (pathsOverlap(absolute, target, info.platform)) prefixes.add(absolute)
     }
+    for (const systemPath of category.systemAbsolutePaths ?? []) {
+      const absolute = systemPath.replaceAll(/[\\/]+/g, separator)
+      if (pathsOverlap(absolute, target, info.platform)) prefixes.add(absolute)
+    }
   }
   return [...prefixes]
 }

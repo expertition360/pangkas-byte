@@ -11,6 +11,7 @@
 //!   build artifact or log.
 
 use crate::scan::authority::ScanAuthorization;
+use crate::scan::classifier::RuntimeClassifierConfig;
 use crate::scan::model::ScanResult;
 use crate::scan::results::{
     CleanupReviewBatch, HierarchicalTreemapView, ResultFilter, ResultPage, ResultReadySnapshot,
@@ -19,7 +20,7 @@ use crate::scan::results::{
     ResultTreeWindow, ScanResultStore, ScanResultStorePool, TreemapDetail,
 };
 use crate::scan::store::{remove_store_files, StoreQuota, STORE_SIDECAR_SUFFIXES};
-use crate::scan::{run_scan, run_scan_to_store, Progress, ScanOptions};
+use crate::scan::{run_scan, run_scan_to_store_with_runtime, Progress, ScanOptions};
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -363,6 +364,7 @@ pub fn decode_result(bytes: &[u8]) -> Result<ScanResult, String> {
 
 fn execute_scan_to_store(
     options: ScanOptions,
+    runtime_classifier: RuntimeClassifierConfig,
     cancel: Arc<AtomicBool>,
     store_path: PathBuf,
     quota: StoreQuota,
@@ -370,8 +372,9 @@ fn execute_scan_to_store(
 ) -> Result<ScanResult, String> {
     let mut throttle = ProgressThrottle::new(PROGRESS_MIN_INTERVAL);
     let mut emitted_finalizing = false;
-    let result = run_scan_to_store(
+    let result = run_scan_to_store_with_runtime(
         &options,
+        runtime_classifier,
         &cancel,
         &mut |progress| {
             if progress.phase == "finalizing" {
@@ -585,9 +588,16 @@ pub async fn start_scan(
         }
         cleanup_stale_stores(&scans_dir, &worker_session.store_path)?;
         let quota = StoreQuota::for_path(&scans_dir).unwrap_or(preflight_quota);
+        let runtime_classifier = RuntimeClassifierConfig::detect_host();
+        for prefix in runtime_classifier.preserve_prefixes() {
+            if !options.preserve_prefixes.contains(&prefix) {
+                options.preserve_prefixes.push(prefix);
+            }
+        }
         let progress_flag = thread_flag.clone();
         execute_scan_to_store(
             options,
+            runtime_classifier,
             thread_flag,
             worker_session.store_path.clone(),
             quota,

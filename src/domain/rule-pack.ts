@@ -28,8 +28,13 @@ export interface Category {
    */
   homeRelativePaths: ReadonlyArray<string>
   /**
+   * Optional system-absolute POSIX segment prefixes that identify this
+   * category outside the user home (e.g. "/var/lib/systemd/coredump").
+   */
+  systemAbsolutePaths?: ReadonlyArray<string> | undefined
+  /**
    * Process names that own this data at runtime. When any are running the
-   * batch layer skips the item ("Chrome is running right now").
+   * classifier vetoes promotion and the batch layer skips the item.
    */
   ownerProcessNames: ReadonlyArray<string>
 }
@@ -54,6 +59,10 @@ export interface RulePack {
   promotionThreshold: number
   signalWeights: SignalWeights
   categories: ReadonlyArray<Category>
+  /** Optional OS temp/cache absolute roots for heuristic location scoring. */
+  tempCacheAbsolute?: ReadonlyArray<string> | undefined
+  /** Optional home-relative temp/cache roots for heuristic location scoring. */
+  tempCacheHomeRelative?: ReadonlyArray<string> | undefined
   protectedHomeRelative: ReadonlyArray<string>
   protectedSystemAbsolute: ReadonlyArray<string>
   cloudSyncPrefixes: ReadonlyArray<string>
@@ -81,6 +90,7 @@ const CategorySchema = Schema.Struct({
   rating: Rating,
   costLine: Schema.String,
   homeRelativePaths: Schema.Array(Schema.String),
+  systemAbsolutePaths: Schema.optional(Schema.Array(Schema.String)),
   ownerProcessNames: Schema.Array(Schema.String),
 })
 
@@ -98,6 +108,8 @@ const RulePackSchema = Schema.Struct({
   promotionThreshold: Schema.Number,
   signalWeights: SignalWeightsSchema,
   categories: Schema.Array(CategorySchema),
+  tempCacheAbsolute: Schema.optional(Schema.Array(Schema.String)),
+  tempCacheHomeRelative: Schema.optional(Schema.Array(Schema.String)),
   protectedHomeRelative: Schema.Array(Schema.String),
   protectedSystemAbsolute: Schema.Array(Schema.String),
   cloudSyncPrefixes: Schema.Array(Schema.String),
@@ -147,13 +159,18 @@ function validateSemantics(pack: RulePack): void {
     if (ids.has(category.id))
       throw new Error(`duplicate category id ${category.id}`)
     ids.add(category.id)
-    for (const rawPath of category.homeRelativePaths) {
+    for (const rawPath of [
+      ...category.homeRelativePaths,
+      ...(category.systemAbsolutePaths ?? []),
+    ]) {
       if (!hasNonEmptySegments(rawPath)) {
         throw new Error(`invalid category path in ${category.id}`)
       }
     }
   }
   for (const rawPath of [
+    ...(pack.tempCacheAbsolute ?? []),
+    ...(pack.tempCacheHomeRelative ?? []),
     ...pack.protectedHomeRelative,
     ...pack.protectedSystemAbsolute,
     ...pack.cloudSyncPrefixes,
@@ -183,15 +200,21 @@ export const CONSERVATIVE_FALLBACK: RulePack = {
     sizeBoostInCache: 0,
   },
   categories: [],
+  tempCacheAbsolute: [],
+  tempCacheHomeRelative: [],
   protectedHomeRelative: [
     'Documents',
     'Desktop',
     'Pictures',
     'Music',
     'Movies',
+    'Videos',
     'Library/Application Support',
     'Library/Mail',
     'Library/Messages',
+    '.config',
+    '.local/share',
+    'AppData/Roaming',
   ],
   protectedSystemAbsolute: [
     '/System',

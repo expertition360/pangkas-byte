@@ -1,3 +1,4 @@
+import { Option, Schema } from 'effect'
 import type {
   ResultFilter,
   ResultSelection,
@@ -5,6 +6,19 @@ import type {
   ResultTreeQuery,
   ResultTreeWindow,
 } from '../domain/result-model'
+
+const GlobalNavigatorHintsSchema = Schema.Struct({
+  navigator: Schema.optional(
+    Schema.Struct({
+      hardwareConcurrency: Schema.optional(Schema.Number),
+      deviceMemory: Schema.optional(Schema.Number),
+    }),
+  ),
+})
+
+const decodeGlobalNavigatorHints = Schema.decodeUnknownOption(
+  GlobalNavigatorHintsSchema,
+)
 
 /** Largest visible folders warmed when a fresh tree window becomes ready. */
 export const EXPLORER_PREWARM_FOLDER_LIMIT = 4
@@ -32,11 +46,13 @@ export function explorerPrewarmBudget(
   deviceMemoryGiB?: number,
 ): ExplorerPrewarmBudget {
   const lowCore =
-    typeof hardwareConcurrency === 'number' &&
+    hardwareConcurrency !== undefined &&
+    Number.isFinite(hardwareConcurrency) &&
     hardwareConcurrency > 0 &&
     hardwareConcurrency <= 4
   const lowMemory =
-    typeof deviceMemoryGiB === 'number' &&
+    deviceMemoryGiB !== undefined &&
+    Number.isFinite(deviceMemoryGiB) &&
     deviceMemoryGiB > 0 &&
     deviceMemoryGiB <= 4
   if (lowCore || lowMemory) {
@@ -54,11 +70,14 @@ export function explorerPrewarmBudget(
 }
 
 export function detectExplorerPrewarmBudget(): ExplorerPrewarmBudget {
-  if (typeof navigator === 'undefined') {
+  const parsed = decodeGlobalNavigatorHints(globalThis)
+  if (Option.isNone(parsed) || parsed.value.navigator === undefined) {
     return explorerPrewarmBudget()
   }
-  const nav = navigator as Navigator & { deviceMemory?: number }
-  return explorerPrewarmBudget(nav.hardwareConcurrency, nav.deviceMemory)
+  return explorerPrewarmBudget(
+    parsed.value.navigator.hardwareConcurrency,
+    parsed.value.navigator.deviceMemory,
+  )
 }
 
 /** Stable key for one speculative layout, selection, and page combination. */

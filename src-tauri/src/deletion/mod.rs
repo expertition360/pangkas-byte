@@ -9,6 +9,9 @@ use crate::deletion::ports::{FileDeleter, OwnerProbe, RestoreRecovery, TrashPort
 use crate::scan::authority::{
     canonicalize_existing_path, AuthorizedItem, ItemKind, ScanAuthorization,
 };
+use crate::scan::classifier::{
+    contains_cloud_run, embedded_rule_pack, path_segments_lower, RuntimeClassifierConfig,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -19,7 +22,6 @@ use std::path::{Path, PathBuf};
 /// bounded.
 pub(crate) const MAX_BATCH_ITEMS: usize = 100;
 pub(crate) const REPORT_DETAIL_LIMIT: usize = 100;
-const RULE_PACK_JSON: &str = include_str!("../../../src/domain/rule-pack-v1.json");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -197,30 +199,22 @@ pub struct RestoreRequest {
     pub manifest_id: String,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RulePack {
-    version: u8,
-    categories: Vec<RuleCategory>,
-    protected_home_relative: Vec<PathBuf>,
-    protected_system_absolute: Vec<PathBuf>,
-    cloud_sync_prefixes: Vec<PathBuf>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RuleCategory {
-    rating: CategoryRating,
-    owner_process_names: Vec<String>,
-    home_relative_paths: Vec<PathBuf>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CategoryRating {
     Safe,
     Caution,
     Risky,
+}
+
+impl CategoryRating {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "safe" => Ok(Self::Safe),
+            "caution" => Ok(Self::Caution),
+            "risky" => Ok(Self::Risky),
+            other => Err(format!("unsupported rule pack category rating '{other}'")),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -240,8 +234,14 @@ struct ResolvedCategory {
 
 impl BackendRules {
     pub fn load(home: PathBuf) -> Result<Self, String> {
-        let pack: RulePack =
-            serde_json::from_str(RULE_PACK_JSON).map_err(|error| error.to_string())?;
+        Self::load_with_runtime(home, &RuntimeClassifierConfig::default())
+    }
+
+    pub fn load_with_runtime(
+        home: PathBuf,
+        runtime: &RuntimeClassifierConfig,
+    ) -> Result<Self, String> {
+        let pack = embedded_rule_pack();
         if pack.version != 1 {
             return Err(format!(
                 "unsupported deletion rule pack version {}",
@@ -273,7 +273,8 @@ impl BackendRules {
             }
         }
         let mut protected_system_paths = Vec::new();
-        for configured in pack.protected_system_absolute {
+        for raw_configured in &pack.protected_system_absolute {
+            let configured = PathBuf::from(raw_configured);
             if !protected_system_paths.contains(&configured) {
                 protected_system_paths.push(configured.clone());
             }
@@ -286,30 +287,54 @@ impl BackendRules {
         let cloud_sync_runs = pack
             .cloud_sync_prefixes
             .iter()
-            .map(|prefix| path_segments_lower(prefix))
+            .map(|prefix| path_segments_lower(Path::new(prefix)))
             .filter(|segments| !segments.is_empty())
             .collect();
-        Ok(Self {
-            categories: pack
-                .categories
-                .into_iter()
-                .map(|category| {
-                    let paths = category
-                        .home_relative_paths
-                        .into_iter()
-                        .flat_map(|path| {
-                            home_roots
-                                .iter()
-                                .map(move |home_root| home_root.join(&path))
-                        })
-                        .collect();
-                    ResolvedCategory {
-                        rating: category.rating,
-                        owner_process_names: category.owner_process_names,
-                        paths,
+        let mut categories = Vec::with_capacity(pack.categories.len());
+        for category in &pack.categories {
+            let rating = CategoryRating::parse(&category.rating)?;
+            let mut paths = Vec::new();
+            for relative in &category.home_relative_paths {
+                for home_root in &home_roots {
+                    let configured = home_root.join(relative);
+                    if !paths.contains(&configured) {
+                        paths.push(configured);
                     }
-                })
-                .collect(),
+                }
+            }
+            for system_path in &category.system_absolute_paths {
+                let configured = PathBuf::from(system_path);
+                if !paths.contains(&configured) {
+                    paths.push(configured.clone());
+                }
+                if let Ok(resolved) = canonicalize_existing_path(&configured) {
+                    if !paths.contains(&resolved) {
+                        paths.push(resolved);
+                    }
+                }
+            }
+            for (override_id, override_path) in &runtime.category_absolute_overrides {
+                if override_id != &category.id {
+                    continue;
+                }
+                let configured = PathBuf::from(override_path);
+                if !paths.contains(&configured) {
+                    paths.push(configured.clone());
+                }
+                if let Ok(resolved) = canonicalize_existing_path(&configured) {
+                    if !paths.contains(&resolved) {
+                        paths.push(resolved);
+                    }
+                }
+            }
+            categories.push(ResolvedCategory {
+                rating,
+                owner_process_names: category.owner_process_names.clone(),
+                paths,
+            });
+        }
+        Ok(Self {
+            categories,
             protected_paths,
             protected_system_paths,
             cloud_sync_runs,
@@ -324,7 +349,7 @@ impl BackendRules {
         let home = home
             .map(PathBuf::from)
             .ok_or_else(|| "home directory is unavailable".to_owned())?;
-        Self::load(home)
+        Self::load_with_runtime(home, &RuntimeClassifierConfig::from_host_env())
     }
 
     fn matching_category(&self, path: &Path) -> Option<&ResolvedCategory> {
@@ -367,49 +392,6 @@ impl BackendRules {
                 .iter()
                 .any(|protected| system_paths_overlap(path, protected))
     }
-}
-
-fn path_segments_lower(path: &Path) -> Vec<String> {
-    let raw = path.to_string_lossy().replace('\\', "/");
-    let stripped = raw
-        .strip_prefix("//?/UNC/")
-        .or_else(|| raw.strip_prefix("//?/unc/"))
-        .or_else(|| raw.strip_prefix("//?/"))
-        .unwrap_or(&raw);
-    stripped
-        .split('/')
-        .filter(|segment| !segment.is_empty() && *segment != ".")
-        .map(str::to_lowercase)
-        .collect()
-}
-
-fn matches_cloud_segment(segment_lower: &str, target: &str) -> bool {
-    if segment_lower == target {
-        return true;
-    }
-    if target == "onedrive" && segment_lower.starts_with("onedrive - ") {
-        return true;
-    }
-    if target == "dropbox" && segment_lower.starts_with("dropbox (") {
-        return true;
-    }
-    false
-}
-
-fn contains_cloud_run(hay: &[String], needle: &[String]) -> bool {
-    if hay.len() < needle.len() || needle.is_empty() {
-        return false;
-    }
-    for start in 0..=(hay.len() - needle.len()) {
-        if needle
-            .iter()
-            .enumerate()
-            .all(|(offset, expected)| matches_cloud_segment(&hay[start + offset], expected))
-        {
-            return true;
-        }
-    }
-    false
 }
 
 fn path_contains(path: &Path, parent: &Path) -> bool {
@@ -2743,5 +2725,31 @@ mod tests {
             assert!(rules.is_protected(&temp.path().join("documents/secret.pdf")));
             assert!(rules.is_protected(Path::new("/private/etc/hosts")));
         }
+
+        // Expanded protected user-data zones and fixed thumbnail owner policy.
+        assert!(rules.is_protected(&temp.path().join("Videos/family.mp4")));
+        assert!(rules.is_protected(&temp.path().join(".config/git/config")));
+        assert!(rules.is_protected(&temp.path().join(".local/share/Trash/files/a")));
+        assert!(rules.is_protected(&temp.path().join("AppData/Roaming/Code/User/settings.json")));
+        assert!(rules
+            .owner_process_names(&temp.path().join("Library/QuickLook/cache.db"))
+            .is_empty());
+
+        // Env-overridden safe cache paths are honored by BackendRules.
+        let custom_npm = temp.path().join("custom-npm-cache");
+        fs::create_dir_all(&custom_npm).expect("mkdir");
+        let runtime = RuntimeClassifierConfig {
+            category_absolute_overrides: vec![(
+                "npm-cache".to_owned(),
+                custom_npm.to_string_lossy().into_owned(),
+            )],
+            ..RuntimeClassifierConfig::default()
+        };
+        let rules_with_env =
+            BackendRules::load_with_runtime(temp.path().to_path_buf(), &runtime).expect("rules");
+        let matched = rules_with_env
+            .matching_category(&custom_npm.join("_cacache/blob"))
+            .expect("custom npm-cache should match");
+        assert_eq!(matched.rating, CategoryRating::Safe);
     }
 }

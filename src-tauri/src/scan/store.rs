@@ -26,6 +26,7 @@ pub(crate) const STALE_SELECTION_RECEIPT_COUNT_KEY: &str = "stale_selection_summ
 pub(crate) const STALE_SELECTION_RECEIPT_BYTES_KEY: &str = "stale_selection_summary_cleanup_bytes";
 pub(crate) const STALE_SELECTION_RECEIPT_FOLDERS_KEY: &str = "stale_selection_summary_folder_count";
 pub(crate) const SUBTREE_MASK_VALID_KEY: &str = "subtree_mask_valid";
+pub(crate) const RUNTIME_CLASSIFIER_META_KEY: &str = "runtime_classifier_json";
 const PADDED_U64_WIDTH: usize = 20;
 
 const INSERT_ENTRY_SQL: &str = "INSERT INTO entries (
@@ -558,6 +559,20 @@ impl ScanStore {
         self.put_meta_i64("now_epoch_secs", now_epoch_secs)?;
         self.put_meta_u64("stale_secs", stale_secs)?;
         self.put_meta_u64("large_bytes", large_bytes)
+    }
+
+    /// Persist runtime classifier overrides and running-owner snapshot so
+    /// subsequent read-only result queries match the indexed verdicts.
+    pub fn set_runtime_classifier_config(
+        &mut self,
+        config: &super::classifier::RuntimeClassifierConfig,
+    ) -> Result<(), String> {
+        if config.is_empty() {
+            return Ok(());
+        }
+        let encoded = serde_json::to_string(config)
+            .map_err(|error| format!("cannot encode runtime classifier config: {error}"))?;
+        self.put_meta_text(RUNTIME_CLASSIFIER_META_KEY, &encoded)
     }
 
     pub fn insert_entry(&mut self, entry: &StoredEntry<'_>) -> Result<(), String> {

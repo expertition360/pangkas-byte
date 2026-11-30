@@ -16,7 +16,39 @@
       "rating": "safe",
       "costLine": "npm re-downloads packages on demand; installed projects are untouched.",
       "ownerProcessNames": [],
-      "homeRelativePaths": [".npm"]
+      "homeRelativePaths": [".npm", "AppData/Local/npm-cache"]
+    },
+    {
+      "id": "yarn-cache",
+      "label": "Yarn cache",
+      "rating": "safe",
+      "costLine": "Yarn re-downloads packages on demand; installed projects are untouched.",
+      "ownerProcessNames": [],
+      "homeRelativePaths": [
+        "Library/Caches/Yarn",
+        ".cache/yarn",
+        "AppData/Local/Yarn/Cache"
+      ]
+    },
+    {
+      "id": "bun-cache",
+      "label": "Bun install cache",
+      "rating": "safe",
+      "costLine": "Bun re-downloads package archives on demand; installed projects are untouched.",
+      "ownerProcessNames": [],
+      "homeRelativePaths": [".bun/install/cache"]
+    },
+    {
+      "id": "pnpm-store",
+      "label": "pnpm store",
+      "rating": "caution",
+      "costLine": "pnpm re-downloads missing packages on demand; offline installs need the store.",
+      "ownerProcessNames": [],
+      "homeRelativePaths": [
+        "Library/pnpm/store",
+        ".pnpm-store",
+        "AppData/Local/pnpm/store"
+      ]
     },
     {
       "id": "pip-cache",
@@ -43,12 +75,84 @@
       ]
     },
     {
+      "id": "cargo-registry-cache",
+      "label": "Cargo registry cache",
+      "rating": "safe",
+      "costLine": "Cargo re-downloads crates on demand; project targets are untouched.",
+      "ownerProcessNames": [],
+      "homeRelativePaths": [".cargo/registry/cache", ".cargo/registry/src"]
+    },
+    {
+      "id": "cargo-git-cache",
+      "label": "Cargo Git checkouts",
+      "rating": "caution",
+      "costLine": "Cargo clones Git dependencies again on the next build; offline builds need them.",
+      "ownerProcessNames": [],
+      "homeRelativePaths": [".cargo/git"]
+    },
+    {
+      "id": "go-build-cache",
+      "label": "Go build cache",
+      "rating": "safe",
+      "costLine": "Go recompiles cached packages on demand.",
+      "ownerProcessNames": [],
+      "homeRelativePaths": [
+        "Library/Caches/go-build",
+        ".cache/go-build",
+        "AppData/Local/go-build"
+      ]
+    },
+    {
+      "id": "go-mod-cache",
+      "label": "Go module cache",
+      "rating": "caution",
+      "costLine": "Go downloads modules again; large repos can face a slow rebuild.",
+      "ownerProcessNames": [],
+      "homeRelativePaths": ["go/pkg/mod"]
+    },
+    {
+      "id": "gradle-cache",
+      "label": "Gradle cache",
+      "rating": "caution",
+      "costLine": "Gradle re-downloads dependencies and distributions on the next build.",
+      "ownerProcessNames": [],
+      "homeRelativePaths": [
+        ".gradle/caches",
+        ".gradle/wrapper/dists",
+        ".gradle/daemon"
+      ]
+    },
+    {
+      "id": "maven-cache",
+      "label": "Maven local repository",
+      "rating": "caution",
+      "costLine": "Maven re-downloads artifacts on demand; offline builds need the local repository.",
+      "ownerProcessNames": [],
+      "homeRelativePaths": [".m2/repository", ".m2/wrapper/dists"]
+    },
+    {
+      "id": "homebrew-cache",
+      "label": "Homebrew download cache",
+      "rating": "safe",
+      "costLine": "Homebrew re-downloads bottles and source tarballs on demand.",
+      "ownerProcessNames": [],
+      "homeRelativePaths": ["Library/Caches/Homebrew", ".cache/Homebrew"]
+    },
+    {
       "id": "xcode-derived-data",
       "label": "Xcode DerivedData",
       "rating": "safe",
       "costLine": "Xcode rebuilds indexes, intermediates and products on the next build.",
       "ownerProcessNames": ["Xcode"],
       "homeRelativePaths": ["Library/Developer/Xcode/DerivedData"]
+    },
+    {
+      "id": "xcode-archives",
+      "label": "Xcode Archives",
+      "rating": "caution",
+      "costLine": "Old archives and dSYMs cannot be recreated and may be needed for crash symbolication.",
+      "ownerProcessNames": ["Xcode"],
+      "homeRelativePaths": ["Library/Developer/Xcode/Archives"]
     },
     {
       "id": "browser-chromium-cache",
@@ -77,11 +181,23 @@
       ]
     },
     {
+      "id": "browser-firefox-cache",
+      "label": "Firefox browser cache",
+      "rating": "safe",
+      "costLine": "Pages and media re-download; bookmarks and sign-ins live in the separate profile folder.",
+      "ownerProcessNames": ["Firefox", "firefox", "firefox.exe"],
+      "homeRelativePaths": [
+        "Library/Caches/Firefox/Profiles",
+        ".cache/mozilla/firefox",
+        "AppData/Local/Mozilla/Firefox/Profiles"
+      ]
+    },
+    {
       "id": "thumbnail-caches",
       "label": "Thumbnail caches",
       "rating": "safe",
       "costLine": "Your file manager rebuilds previews when needed.",
-      "ownerProcessNames": ["Finder", "explorer.exe"],
+      "ownerProcessNames": [],
       "homeRelativePaths": [
         "Library/QuickLook",
         ".cache/thumbnails",
@@ -96,9 +212,9 @@
       "ownerProcessNames": [],
       "homeRelativePaths": [
         "Library/Logs/DiagnosticReports",
-        "var/lib/systemd/coredump",
         "AppData/Local/CrashDumps"
-      ]
+      ],
+      "systemAbsolutePaths": ["/var/lib/systemd/coredump", "/var/crash"]
     },
     {
       "id": "ios-simulators",
@@ -107,17 +223,36 @@
       "costLine": "Deleting a simulator destroys its apps and state permanently.",
       "ownerProcessNames": ["Simulator"],
       "homeRelativePaths": ["Library/Developer/CoreSimulator/Devices"]
+    },
+    {
+      "id": "android-avd",
+      "label": "Android virtual devices",
+      "rating": "risky",
+      "costLine": "Deleting an AVD destroys its installed apps, snapshots, and emulator state permanently.",
+      "ownerProcessNames": [
+        "qemu-system-x86_64",
+        "qemu-system-aarch64",
+        "emulator",
+        "emulator.exe"
+      ],
+      "homeRelativePaths": [".android/avd"]
     }
   ],
+  "tempCacheAbsolute": ["/tmp", "/private/tmp", "/var/tmp"],
+  "tempCacheHomeRelative": ["Library/Caches", ".cache", "AppData/Local/Temp"],
   "protectedHomeRelative": [
     "Documents",
     "Desktop",
     "Pictures",
     "Music",
     "Movies",
+    "Videos",
     "Library/Application Support",
     "Library/Mail",
-    "Library/Messages"
+    "Library/Messages",
+    ".config",
+    ".local/share",
+    "AppData/Roaming"
   ],
   "protectedSystemAbsolute": [
     "/System",

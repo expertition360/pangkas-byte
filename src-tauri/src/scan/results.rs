@@ -2,13 +2,14 @@
 
 use super::authority::{validate_metadata_path, validate_parent_path};
 pub use super::classifier::CleanupReviewItem;
-use super::classifier::{Classifier, TriageItem};
+use super::classifier::{Classifier, RuntimeClassifierConfig, TriageItem};
 use super::hardware::HardwareProfile;
 use super::model::{Gap, GapStatus};
 use super::store::{
-    open_read_only, open_read_only_with_cache, read_meta, STALE_SELECTION_RECEIPT_BYTES_KEY,
-    STALE_SELECTION_RECEIPT_COUNT_KEY, STALE_SELECTION_RECEIPT_FOLDERS_KEY,
-    STALE_SELECTION_RECEIPT_VERSION, STALE_SELECTION_RECEIPT_VERSION_KEY, SUBTREE_MASK_VALID_KEY,
+    open_read_only, open_read_only_with_cache, read_meta, RUNTIME_CLASSIFIER_META_KEY,
+    STALE_SELECTION_RECEIPT_BYTES_KEY, STALE_SELECTION_RECEIPT_COUNT_KEY,
+    STALE_SELECTION_RECEIPT_FOLDERS_KEY, STALE_SELECTION_RECEIPT_VERSION,
+    STALE_SELECTION_RECEIPT_VERSION_KEY, SUBTREE_MASK_VALID_KEY,
 };
 use rusqlite::{params, Connection, Row};
 use serde::{Deserialize, Serialize};
@@ -686,14 +687,23 @@ impl SharedStoreMetadata {
         let gap_overflow = meta_u64(connection, "gap_overflow")?;
         let root_unknown_gaps = meta_u64(connection, "root_unknown_gaps")?;
         let subtree_mask_valid = meta_bool(connection, SUBTREE_MASK_VALID_KEY).unwrap_or(false);
+        let runtime_classifier =
+            match optional_meta_text(connection, RUNTIME_CLASSIFIER_META_KEY)? {
+                Some(encoded) => serde_json::from_str::<RuntimeClassifierConfig>(&encoded)
+                    .map_err(|error| {
+                        format!("scan store runtime classifier metadata is invalid: {error}")
+                    })?,
+                None => RuntimeClassifierConfig::default(),
+            };
 
         Ok(Self {
-            classifier: Arc::new(Classifier::new(
+            classifier: Arc::new(Classifier::with_runtime_config(
                 home_path,
                 platform,
                 now_epoch_secs,
                 stale_secs,
                 large_bytes,
+                &runtime_classifier,
             )),
             root_path,
             cancelled,
@@ -4968,6 +4978,23 @@ fn meta_text(connection: &Connection, key: &str) -> Result<String, String> {
         .map_err(|error| format!("scan store metadata '{key}' is not valid UTF-8: {error}"))
 }
 
+fn optional_meta_text(connection: &Connection, key: &str) -> Result<Option<String>, String> {
+    let Some(bytes) = connection
+        .query_row(
+            "SELECT value FROM scan_meta WHERE key = ?1",
+            params![key],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|error| format!("scan store metadata '{key}' is not valid UTF-8: {error}"))
+}
+
 fn meta_u64(connection: &Connection, key: &str) -> Result<u64, String> {
     let value = meta_text(connection, key)?;
     value
@@ -8170,5 +8197,84 @@ mod tests {
             .expect("windows root query");
         assert_eq!(posix_match, 1);
         assert_eq!(win_match, 1);
+    }
+
+    #[test]
+    fn runtime_classifier_config_persists_in_store_and_matches_indexed_verdicts() {
+        let home = tempdir().expect("home dir");
+        let chrome_cache = home.path().join("Library/Caches/Google/Chrome/Default");
+        let custom_npm = home.path().join("custom-npm");
+        std::fs::create_dir_all(&chrome_cache).expect("chrome dir");
+        std::fs::create_dir_all(&custom_npm).expect("custom npm dir");
+        let chrome_file = chrome_cache.join("data.bin");
+        let custom_file = custom_npm.join("pkg.tgz");
+        std::fs::write(&chrome_file, vec![b'c'; 2_048]).expect("chrome file");
+        std::fs::write(&custom_file, vec![b'n'; 2_048]).expect("custom file");
+
+        let canonical_home = std::fs::canonicalize(home.path()).expect("canonical home");
+        let canonical_chrome = std::fs::canonicalize(&chrome_file).expect("canonical chrome");
+        let canonical_custom_dir =
+            std::fs::canonicalize(&custom_npm).expect("canonical custom dir");
+        let canonical_custom_file =
+            std::fs::canonicalize(&custom_file).expect("canonical custom file");
+
+        let mut opts = options(canonical_home.clone());
+        opts.home_path = canonical_home.to_string_lossy().into_owned();
+        opts.large_bytes = 1_024;
+        opts.preserve_prefixes = vec![
+            std::fs::canonicalize(&chrome_cache).expect("canonical chrome cache"),
+            canonical_custom_dir.clone(),
+        ];
+
+        let runtime = RuntimeClassifierConfig {
+            category_absolute_overrides: vec![(
+                "npm-cache".to_owned(),
+                canonical_custom_dir.to_string_lossy().into_owned(),
+            )],
+            extra_temp_cache_absolute: Vec::new(),
+            running_owners: vec!["Google Chrome".to_owned()],
+        };
+        let store_dir = tempdir().expect("store dir");
+        let store_path = store_dir.path().join("runtime-classifier.sqlite");
+        let cancel = AtomicBool::new(false);
+        crate::scan::run_scan_to_store_with_runtime(
+            &opts,
+            runtime,
+            &cancel,
+            &mut |_| {},
+            &store_path,
+            StoreQuota::for_path(store_dir.path()).expect("quota"),
+        )
+        .expect("scan with runtime config");
+
+        let result_store = ScanResultStore::open(&store_path).expect("open store");
+        let chrome_receipt = result_store
+            .receipt(&canonical_chrome.to_string_lossy())
+            .expect("chrome receipt query")
+            .expect("chrome receipt");
+        assert_eq!(chrome_receipt.receipt.verdict, "review");
+        assert!(chrome_receipt
+            .vetoes
+            .iter()
+            .any(|veto| veto.contains("owning application is running: Google Chrome")));
+
+        let custom_receipt = result_store
+            .receipt(&canonical_custom_file.to_string_lossy())
+            .expect("custom npm receipt query")
+            .expect("custom npm receipt");
+        assert_eq!(custom_receipt.receipt.verdict, "safe");
+        assert_eq!(custom_receipt.category_label.as_deref(), Some("npm cache"));
+
+        let safe_page = result_store
+            .page(ResultFilter::Safe, 0)
+            .expect("safe page");
+        assert!(safe_page
+            .rows
+            .iter()
+            .any(|row| row.path == canonical_custom_file.to_string_lossy()));
+        assert!(!safe_page
+            .rows
+            .iter()
+            .any(|row| row.path == canonical_chrome.to_string_lossy()));
     }
 }

@@ -448,14 +448,16 @@ impl ScanSink for MemorySink {
 
 struct StoreSink {
     store: ScanStore,
+    runtime_classifier: classifier::RuntimeClassifierConfig,
     classifier: Option<Arc<Classifier>>,
     platform: Option<&'static str>,
 }
 
 impl StoreSink {
-    fn new(store: ScanStore) -> Self {
+    fn new(store: ScanStore, runtime_classifier: classifier::RuntimeClassifierConfig) -> Self {
         Self {
             store,
+            runtime_classifier,
             classifier: None,
             platform: None,
         }
@@ -493,12 +495,15 @@ impl ScanSink for StoreSink {
             opts.stale_secs,
             opts.large_bytes,
         )?;
-        self.classifier = Some(Arc::new(Classifier::new(
+        self.store
+            .set_runtime_classifier_config(&self.runtime_classifier)?;
+        self.classifier = Some(Arc::new(Classifier::with_runtime_config(
             &opts.home_path,
             platform,
             opts.now_epoch_secs.max(0) as u64,
             opts.stale_secs,
             opts.large_bytes,
+            &self.runtime_classifier,
         )));
         Ok(())
     }
@@ -1738,6 +1743,26 @@ pub fn run_scan_to_store(
     store_path: impl AsRef<Path>,
     quota: StoreQuota,
 ) -> Result<ScanResult, ScanError> {
+    run_scan_to_store_with_runtime(
+        opts,
+        classifier::RuntimeClassifierConfig::default(),
+        cancel,
+        progress_cb,
+        store_path,
+        quota,
+    )
+}
+
+/// Run the disk-backed scan with explicit backend-derived environment overrides
+/// and live running-owner snapshot.
+pub fn run_scan_to_store_with_runtime(
+    opts: &ScanOptions,
+    runtime_classifier: classifier::RuntimeClassifierConfig,
+    cancel: &AtomicBool,
+    progress_cb: &mut dyn FnMut(&Progress),
+    store_path: impl AsRef<Path>,
+    quota: StoreQuota,
+) -> Result<ScanResult, ScanError> {
     let started = Instant::now();
     let normalized = normalize_scan_options(opts)?;
     let profile = HardwareProfile::detect(&normalized.target);
@@ -1754,7 +1779,7 @@ pub fn run_scan_to_store(
                 message,
             }
         })?;
-    let mut store_sink = StoreSink::new(store);
+    let mut store_sink = StoreSink::new(store, runtime_classifier);
     if let Err(message) = store_sink.configure(&normalized) {
         let error = ScanError::Store {
             path: store_path,
