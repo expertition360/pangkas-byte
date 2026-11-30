@@ -215,7 +215,8 @@ impl ScanAuthorization {
 }
 
 struct RawStoreAuthorizedItem {
-    path: String,
+    dir_id: Option<i64>,
+    path: Option<String>,
     parent_path: Option<String>,
     kind: i64,
     logical_bytes: i64,
@@ -234,66 +235,136 @@ struct RawStoreAuthorizedItem {
 fn load_store_item(connection: &Connection, path: &Path) -> Result<Option<AuthorizedItem>, String> {
     let platform = String::from_utf8(read_meta(connection, "platform")?)
         .map_err(|error| format!("scan store platform metadata is not valid UTF-8: {error}"))?;
-    load_store_item_with_platform(connection, path, &platform)
+    load_store_item_with_dir_id(connection, path, &platform).map(|opt| opt.map(|(item, _)| item))
 }
 
-fn load_store_item_with_platform(
+fn load_store_item_with_dir_id(
     connection: &Connection,
     path: &Path,
     platform: &str,
-) -> Result<Option<AuthorizedItem>, String> {
+) -> Result<Option<(AuthorizedItem, Option<i64>)>, String> {
     let path_text = path.to_string_lossy();
     let raw = connection
-        .query_row(
-            "SELECT path, parent_path, kind, logical_bytes, directory_complete,
+        .prepare_cached(
+            "SELECT dir_id, path, parent_path, kind, logical_bytes, directory_complete,
                     metadata_kind, metadata_bytes, modified_secs, modified_nanos,
                     changed_secs, changed_nanos, object_device, object_inode,
                     object_file_id
                FROM entries
               WHERE path = ?1 AND deletion_authorized = 1
               LIMIT 1",
-            params![path_text.as_ref()],
-            raw_store_item_from_row,
         )
+        .map_err(|error| error.to_string())?
+        .query_row(params![path_text.as_ref()], raw_store_item_from_row)
+        .optional()
+        .map_err(|error| error.to_string())?;
+    if let Some(raw) = raw {
+        let dir_id = raw.dir_id;
+        return Ok(Some((
+            decode_store_item(raw, platform, None, None)?,
+            dir_id,
+        )));
+    }
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok(None);
+    };
+    let parent_text = parent.to_string_lossy();
+    let parent_dir_id: Option<i64> = connection
+        .prepare_cached("SELECT dir_id FROM entries WHERE path = ?1 AND kind = 0 LIMIT 1")
+        .map_err(|error| error.to_string())?
+        .query_row(params![parent_text.as_ref()], |row| row.get(0))
+        .optional()
+        .map_err(|error| error.to_string())?
+        .flatten();
+    let Some(parent_dir_id) = parent_dir_id else {
+        return Ok(None);
+    };
+    load_store_child_by_parent(
+        connection,
+        parent_dir_id,
+        parent_text.as_ref(),
+        path_text.as_ref(),
+        &name.to_string_lossy(),
+        platform,
+    )
+}
+
+fn load_store_child_by_parent(
+    connection: &Connection,
+    parent_dir_id: i64,
+    parent_path: &str,
+    child_path: &str,
+    child_name: &str,
+    platform: &str,
+) -> Result<Option<(AuthorizedItem, Option<i64>)>, String> {
+    let raw = connection
+        .prepare_cached(
+            "SELECT dir_id, path, parent_path, kind, logical_bytes, directory_complete,
+                    metadata_kind, metadata_bytes, modified_secs, modified_nanos,
+                    changed_secs, changed_nanos, object_device, object_inode,
+                    object_file_id
+               FROM entries
+              WHERE parent_id = ?1 AND name = ?2 AND deletion_authorized = 1
+              LIMIT 1",
+        )
+        .map_err(|error| error.to_string())?
+        .query_row(params![parent_dir_id, child_name], raw_store_item_from_row)
         .optional()
         .map_err(|error| error.to_string())?;
     let Some(raw) = raw else {
         return Ok(None);
     };
-    decode_store_item(raw, platform).map(Some)
+    let dir_id = raw.dir_id;
+    Ok(Some((
+        decode_store_item(raw, platform, Some(child_path), Some(parent_path))?,
+        dir_id,
+    )))
 }
 
 fn raw_store_item_from_row(row: &Row<'_>) -> rusqlite::Result<RawStoreAuthorizedItem> {
     Ok(RawStoreAuthorizedItem {
-        path: row.get(0)?,
-        parent_path: row.get(1)?,
-        kind: row.get(2)?,
-        logical_bytes: row.get(3)?,
-        directory_complete: row.get(4)?,
-        metadata_kind: row.get(5)?,
-        metadata_bytes: row.get(6)?,
-        modified_secs: row.get(7)?,
-        modified_nanos: row.get(8)?,
-        changed_secs: row.get(9)?,
-        changed_nanos: row.get(10)?,
-        object_device: row.get(11)?,
-        object_inode: row.get(12)?,
-        object_file_id: row.get(13)?,
+        dir_id: row.get(0)?,
+        path: row.get(1)?,
+        parent_path: row.get(2)?,
+        kind: row.get(3)?,
+        logical_bytes: row.get(4)?,
+        directory_complete: row.get(5)?,
+        metadata_kind: row.get(6)?,
+        metadata_bytes: row.get(7)?,
+        modified_secs: row.get(8)?,
+        modified_nanos: row.get(9)?,
+        changed_secs: row.get(10)?,
+        changed_nanos: row.get(11)?,
+        object_device: row.get(12)?,
+        object_inode: row.get(13)?,
+        object_file_id: row.get(14)?,
     })
 }
 
 fn decode_store_item(
     raw: RawStoreAuthorizedItem,
     platform: &str,
+    fallback_path: Option<&str>,
+    fallback_parent_path: Option<&str>,
 ) -> Result<AuthorizedItem, String> {
-    validate_metadata_path(&raw.path, "authorized entry path")?;
-    if raw.parent_path.is_none() {
+    let path = match (raw.path, fallback_path) {
+        (Some(path), _) => path,
+        (None, Some(path)) => path.to_owned(),
+        (None, None) => {
+            return Err("scan store authorized entry has no path".to_owned());
+        }
+    };
+    let parent_path = raw
+        .parent_path
+        .or_else(|| fallback_parent_path.map(str::to_owned));
+    validate_metadata_path(&path, "authorized entry path")?;
+    if parent_path.is_none() {
         return Err(format!(
             "scan store authorized entry has no parent path: {:?}",
-            raw.path
+            path
         ));
     }
-    validate_parent_path(&raw.path, raw.parent_path.as_deref())?;
+    validate_parent_path(&path, parent_path.as_deref())?;
     let kind = match raw.kind {
         0 => ItemKind::Dir,
         1 => ItemKind::File,
@@ -314,13 +385,10 @@ fn decode_store_item(
         raw.object_file_id,
     )?;
     let Some(object) = object else {
-        return Err(format!(
-            "scan store has no object identity for {:?}",
-            raw.path
-        ));
+        return Err(format!("scan store has no object identity for {:?}", path));
     };
     Ok(AuthorizedItem {
-        path: raw.path.into(),
+        path: path.into(),
         kind,
         logical_bytes: nonnegative_store_i64(raw.logical_bytes, "logical bytes")?,
         identity: MetadataIdentity {
@@ -447,7 +515,9 @@ fn decode_store_object_identity(
 }
 
 struct ValidationFrame {
+    dir_id: i64,
     path: PathBuf,
+    path_text: String,
     entries: fs::ReadDir,
 }
 
@@ -497,8 +567,8 @@ fn validate_store_item_tree_inner(
     let connection = open_read_only(store_path)?;
     let platform = String::from_utf8(read_meta(&connection, "platform")?)
         .map_err(|error| format!("scan store platform metadata is not valid UTF-8: {error}"))?;
-    let stored = load_store_item_with_platform(&connection, &selected.path, &platform)?
-        .ok_or_else(|| {
+    let (stored, root_dir_id) =
+        load_store_item_with_dir_id(&connection, &selected.path, &platform)?.ok_or_else(|| {
             format!(
                 "path is not authorized by the scan store: {:?}",
                 selected.path
@@ -512,16 +582,24 @@ fn validate_store_item_tree_inner(
     }
 
     let expected_count = if selected.kind == ItemKind::Dir {
-        store_descendant_count(&connection, &selected.path)?
+        let dir_id = root_dir_id.ok_or_else(|| {
+            format!(
+                "authorized directory is missing its directory id: {:?}",
+                selected.path
+            )
+        })?;
+        store_descendant_count(&connection, dir_id)?
     } else {
         1
     };
     let mut visited_count = 0_u64;
     let mut stack = Vec::new();
-    if let Some(entries) =
-        validate_store_path(&connection, &platform, &selected.path, &mut visited_count)?
+    if let Some((dir_id, entries)) =
+        validate_loaded_store_item(&selected.path, &stored, root_dir_id, &mut visited_count)?
     {
         stack.push(ValidationFrame {
+            dir_id,
+            path_text: selected.path.to_string_lossy().into_owned(),
             path: selected.path.clone(),
             entries,
         });
@@ -539,17 +617,33 @@ fn validate_store_item_tree_inner(
             stack.pop();
             continue;
         };
-        let parent_path = stack
-            .last()
-            .map(|frame| frame.path.clone())
-            .unwrap_or_else(|| selected.path.clone());
+        let (parent_dir_id, parent_path, parent_path_text) = {
+            let frame = stack.last().expect("validation frame exists");
+            (frame.dir_id, frame.path.clone(), frame.path_text.clone())
+        };
         let entry =
             next.map_err(|error| format!("cannot revalidate a child of {parent_path:?}: {error}"))?;
         let path = entry.path();
-        if let Some(entries) =
-            validate_store_path(&connection, &platform, &path, &mut visited_count)?
+        let child_name = entry.file_name();
+        let child_path_text = path.to_string_lossy();
+        let (scanned, child_dir_id) = load_store_child_by_parent(
+            &connection,
+            parent_dir_id,
+            &parent_path_text,
+            child_path_text.as_ref(),
+            &child_name.to_string_lossy(),
+            &platform,
+        )?
+        .ok_or_else(|| format!("new item appeared after scan: {path:?}"))?;
+        if let Some((dir_id, entries)) =
+            validate_loaded_store_item(&path, &scanned, child_dir_id, &mut visited_count)?
         {
-            stack.push(ValidationFrame { path, entries });
+            stack.push(ValidationFrame {
+                dir_id,
+                path_text: child_path_text.into_owned(),
+                path,
+                entries,
+            });
             peak_pending_frames = peak_pending_frames.max(stack.len());
         }
     }
@@ -566,14 +660,12 @@ fn validate_store_item_tree_inner(
     })
 }
 
-fn validate_store_path(
-    connection: &Connection,
-    platform: &str,
+fn validate_loaded_store_item(
     path: &Path,
+    scanned: &AuthorizedItem,
+    dir_id: Option<i64>,
     visited_count: &mut u64,
-) -> Result<Option<fs::ReadDir>, String> {
-    let scanned = load_store_item_with_platform(connection, path, platform)?
-        .ok_or_else(|| format!("new item appeared after scan: {path:?}"))?;
+) -> Result<Option<(i64, fs::ReadDir)>, String> {
     let current = read_metadata_identity(path)
         .map_err(|error| format!("cannot revalidate {path:?}: {error}"))?;
     if current != scanned.identity {
@@ -592,61 +684,36 @@ fn validate_store_path(
         .ok_or_else(|| "directory validation count overflow".to_owned())?;
 
     if scanned.kind == ItemKind::Dir {
-        fs::read_dir(path)
-            .map(Some)
-            .map_err(|error| format!("cannot revalidate directory {path:?}: {error}"))
+        let dir_id = dir_id
+            .ok_or_else(|| format!("authorized directory is missing its directory id: {path:?}"))?;
+        let entries = fs::read_dir(path)
+            .map_err(|error| format!("cannot revalidate directory {path:?}: {error}"))?;
+        Ok(Some((dir_id, entries)))
     } else {
         Ok(None)
     }
 }
 
-fn descendant_range_bounds(parent_path: &str) -> Result<(String, String), String> {
-    let separator = if parent_path.contains('\\') && !parent_path.contains('/') {
-        '\\'
-    } else {
-        '/'
-    };
-    let mut lower = parent_path.to_owned();
-    if !lower.ends_with(separator) {
-        lower.push(separator);
-    }
-    let mut upper_bytes = lower.clone().into_bytes();
-    let last = upper_bytes
-        .last_mut()
-        .ok_or_else(|| "authority range bound is empty".to_owned())?;
-    *last = last
-        .checked_add(1)
-        .ok_or_else(|| "authority range bound overflowed".to_owned())?;
-    let upper = String::from_utf8(upper_bytes)
-        .map_err(|error| format!("authority range bound is not UTF-8: {error}"))?;
-    Ok((lower, upper))
-}
-
-fn store_descendant_count(connection: &Connection, path: &Path) -> Result<u64, String> {
-    let path_text = path.to_string_lossy();
-    let (lower, upper) = descendant_range_bounds(&path_text)?;
-    // Use exact UTF-8 binary range bounds so SQLite seeks `entries_path`
-    // directly and preserves case-sensitive boundaries on Linux.
-    let self_count: i64 = connection
-        .query_row(
-            "SELECT COUNT(*) FROM entries
-              WHERE path = ?1 AND deletion_authorized = 1",
-            params![path_text.as_ref()],
-            |row| row.get(0),
+fn store_descendant_count(connection: &Connection, root_dir_id: i64) -> Result<u64, String> {
+    // Traverse normalized parent_id links so both visible and folded
+    // authorized descendants are counted accurately in one indexed CTE.
+    let total: i64 = connection
+        .prepare_cached(
+            "WITH RECURSIVE sub(dir_id, authorized) AS (
+                 SELECT dir_id, deletion_authorized
+                   FROM entries
+                  WHERE dir_id = ?1
+                 UNION ALL
+                 SELECT e.dir_id, e.deletion_authorized
+                   FROM entries e
+                   JOIN sub s ON e.parent_id = s.dir_id
+                  WHERE s.dir_id IS NOT NULL
+             )
+             SELECT COUNT(*) FROM sub WHERE authorized = 1",
         )
+        .map_err(|error| error.to_string())?
+        .query_row(params![root_dir_id], |row| row.get(0))
         .map_err(|error| error.to_string())?;
-    let descendant_count: i64 = connection
-        .query_row(
-            "SELECT COUNT(*) FROM entries
-              WHERE path >= ?1 AND path < ?2 AND path != ?3
-                AND deletion_authorized = 1",
-            params![lower, upper, path_text.as_ref()],
-            |row| row.get(0),
-        )
-        .map_err(|error| error.to_string())?;
-    let total = self_count
-        .checked_add(descendant_count)
-        .ok_or_else(|| "authorized descendant count overflow".to_owned())?;
     nonnegative_store_i64(total, "authorized descendant count")
 }
 

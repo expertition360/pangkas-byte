@@ -1170,6 +1170,7 @@ mod tests {
                 duplicate_link: false,
                 counts_toward_unique: true,
             })],
+            ..DirNode::empty(PathBuf::from("/Users/demo/.cache"))
         };
 
         let big_file = FileNode {
@@ -1195,6 +1196,7 @@ mod tests {
             unknown_gaps: 1,
             estimated: false,
             children: vec![TreeNode::Dir(cache_dir), TreeNode::File(big_file)],
+            ..DirNode::empty(PathBuf::from("/Users/demo"))
         };
 
         ScanResult {

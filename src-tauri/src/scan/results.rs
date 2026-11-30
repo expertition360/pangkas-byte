@@ -7,7 +7,7 @@ use super::model::{Gap, GapStatus};
 use super::store::{
     open_read_only, read_meta, STALE_SELECTION_RECEIPT_BYTES_KEY,
     STALE_SELECTION_RECEIPT_COUNT_KEY, STALE_SELECTION_RECEIPT_FOLDERS_KEY,
-    STALE_SELECTION_RECEIPT_VERSION, STALE_SELECTION_RECEIPT_VERSION_KEY,
+    STALE_SELECTION_RECEIPT_VERSION, STALE_SELECTION_RECEIPT_VERSION_KEY, SUBTREE_MASK_VALID_KEY,
 };
 use rusqlite::{params, Connection, Row};
 use serde::{Deserialize, Serialize};
@@ -46,8 +46,20 @@ impl ResultFilter {
 
     fn index_name(self) -> &'static str {
         match self {
+            Self::All => "entries_visible_all",
             Self::Safe | Self::Review => "entries_visible_verdict",
-            Self::All | Self::Large | Self::Stale => "entries_visible_all",
+            Self::Large => "entries_visible_large",
+            Self::Stale => "entries_visible_stale",
+        }
+    }
+
+    fn subtree_mask_bit(self) -> u8 {
+        match self {
+            Self::All => super::model::SUBTREE_MASK_HAS_CHILD,
+            Self::Safe => super::model::SUBTREE_MASK_SAFE,
+            Self::Review => super::model::SUBTREE_MASK_REVIEW,
+            Self::Large => super::model::SUBTREE_MASK_LARGE,
+            Self::Stale => super::model::SUBTREE_MASK_STALE,
         }
     }
 
@@ -435,10 +447,15 @@ pub struct HierarchicalTreemapView {
 const ENTRY_COLUMNS: &str = "path, parent_path, kind, visible, logical_bytes, cleanup_bytes,
     allocated_bytes, modified_epoch, is_symlink, duplicate_link, counts_toward_unique,
     directory_complete, estimated, notable_files, directories, folded_files, folded_bytes,
-    unknown_gaps, verdict, large, stale, deletion_authorized";
+    unknown_gaps, verdict, large, stale, deletion_authorized, dir_id, parent_id, name,
+    subtree_mask";
 
 #[derive(Debug, Clone)]
 struct EntryRecord {
+    dir_id: Option<i64>,
+    parent_id: Option<i64>,
+    name: String,
+    subtree_mask: u8,
     path: String,
     parent_path: Option<String>,
     is_dir: bool,
@@ -470,6 +487,7 @@ struct EntryRecord {
 
 #[derive(Debug)]
 struct TreeFrame {
+    parent_dir_id: i64,
     parent_path: String,
     parent_logical_bytes: u64,
     depth: u64,
@@ -480,8 +498,9 @@ struct TreeFrame {
 }
 
 impl TreeFrame {
-    fn new(parent_path: String, parent_logical_bytes: u64, depth: u64) -> Self {
+    fn new(parent_dir_id: i64, parent_path: String, parent_logical_bytes: u64, depth: u64) -> Self {
         Self {
+            parent_dir_id,
             parent_path,
             parent_logical_bytes,
             depth,
@@ -520,7 +539,7 @@ struct TreeRowContext {
 }
 
 struct RawEntryRecord {
-    path: String,
+    path: Option<String>,
     parent_path: Option<String>,
     kind: i64,
     visible: i64,
@@ -542,6 +561,10 @@ struct RawEntryRecord {
     large: i64,
     stale: i64,
     deletion_authorized: i64,
+    dir_id: Option<i64>,
+    parent_id: Option<i64>,
+    name: String,
+    subtree_mask: i64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -620,6 +643,7 @@ pub struct ScanResultStore {
     classifier: Classifier,
     root_path: String,
     cancelled: bool,
+    subtree_mask_valid: bool,
     policy_skips: u64,
     gap_count: u64,
     gap_overflow: u64,
@@ -660,6 +684,7 @@ impl ScanResultStore {
         let gap_count = meta_u64(&connection, "gap_count")?;
         let gap_overflow = meta_u64(&connection, "gap_overflow")?;
         let root_unknown_gaps = meta_u64(&connection, "root_unknown_gaps")?;
+        let subtree_mask_valid = meta_bool(&connection, SUBTREE_MASK_VALID_KEY).unwrap_or(false);
 
         Ok(Self {
             connection,
@@ -672,6 +697,7 @@ impl ScanResultStore {
             ),
             root_path,
             cancelled,
+            subtree_mask_valid,
             policy_skips,
             gap_count,
             gap_overflow,
@@ -1110,17 +1136,18 @@ impl ScanResultStore {
             let populate = (|| {
                 self.connection
                     .execute(
-                        "WITH RECURSIVE included(path) AS (
-                             SELECT entries.path
+                        "WITH RECURSIVE included(path, dir_id) AS (
+                             SELECT entries.path, entries.dir_id
                                FROM temp.selection_includes requested
                               CROSS JOIN entries ON requested.path = entries.path
                               WHERE entries.visible = 1
                                 AND entries.deletion_authorized = 1
                              UNION
-                             SELECT child.path
+                             SELECT child.path, child.dir_id
                                FROM included parent
-                              CROSS JOIN entries child ON child.parent_path = parent.path
-                              WHERE child.visible = 1
+                              CROSS JOIN entries child ON child.parent_id = parent.dir_id
+                              WHERE parent.dir_id IS NOT NULL
+                                AND child.visible = 1
                                 AND child.deletion_authorized = 1
                          )
                          INSERT OR IGNORE INTO temp.result_tree_included(path)
@@ -1130,16 +1157,17 @@ impl ScanResultStore {
                     .map_err(|error| error.to_string())?;
                 self.connection
                     .execute(
-                        "WITH RECURSIVE excluded(path) AS (
-                             SELECT entries.path
+                        "WITH RECURSIVE excluded(path, dir_id) AS (
+                             SELECT entries.path, entries.dir_id
                                FROM temp.selection_excludes requested
                               CROSS JOIN entries ON requested.path = entries.path
                               WHERE entries.visible = 1
                              UNION
-                             SELECT child.path
+                             SELECT child.path, child.dir_id
                                FROM excluded parent
-                              CROSS JOIN entries child ON child.parent_path = parent.path
-                              WHERE child.visible = 1
+                              CROSS JOIN entries child ON child.parent_id = parent.dir_id
+                              WHERE parent.dir_id IS NOT NULL
+                                AND child.visible = 1
                          )
                          INSERT OR IGNORE INTO temp.result_tree_excluded(path)
                          SELECT path FROM excluded",
@@ -1214,19 +1242,18 @@ impl ScanResultStore {
             }
         };
         let sql = format!(
-            "WITH RECURSIVE walk(path, parent_path, cleanup_bytes, kind, selected) AS (
-                 SELECT entries.path,
-                        entries.parent_path,
+            "WITH RECURSIVE walk(dir_id, cleanup_bytes, kind, selected) AS (
+                 SELECT entries.dir_id,
                         entries.cleanup_bytes,
                         entries.kind,
                         {}
                    FROM entries
-                  WHERE entries.parent_path IS NULL
+                  WHERE entries.parent_id IS NULL
                  UNION ALL
-                 SELECT e.path, e.parent_path, e.cleanup_bytes, e.kind, {}
+                 SELECT e.dir_id, e.cleanup_bytes, e.kind, {}
                    FROM walk w
-                  CROSS JOIN entries e ON e.parent_path = w.path
-                  WHERE w.selected = 0
+                  CROSS JOIN entries e ON e.parent_id = w.dir_id
+                  WHERE w.selected = 0 AND w.dir_id IS NOT NULL
              )
              SELECT COUNT(*),
                     COALESCE(SUM(cleanup_bytes), 0),
@@ -1480,15 +1507,15 @@ impl ScanResultStore {
         parent_depth: u64,
     ) -> Result<ResultTreeChildPage, String> {
         let order = match query.sort {
-            ResultTreeChildSort::BytesDescNameAsc => "entries.logical_bytes DESC, entries.path ASC",
+            ResultTreeChildSort::BytesDescNameAsc => "entries.logical_bytes DESC, entries.name ASC",
         };
-        let total = self.tree_children_count(&parent.path, query.filter)?;
+        let total = self.tree_children_count(parent, query.filter)?;
         let page_count = total.div_ceil(RESULTS_PAGE_SIZE).max(1);
         let page_index = query.page_index.min(page_count.saturating_sub(1));
         let offset = page_index
             .checked_mul(RESULTS_PAGE_SIZE)
             .ok_or_else(|| "result tree child page offset is too large".to_owned())?;
-        let records = self.tree_children_rows(&parent.path, query.filter, order, offset)?;
+        let records = self.tree_children_rows(parent, query.filter, order, offset)?;
         let mut rows = Vec::with_capacity(records.len());
         let child_depth = parent_depth
             .checked_add(1)
@@ -1540,42 +1567,78 @@ impl ScanResultStore {
         })
     }
 
-    fn tree_children_count(&self, parent_path: &str, filter: ResultFilter) -> Result<u64, String> {
+    fn tree_children_count(
+        &self,
+        parent: &EntryRecord,
+        filter: ResultFilter,
+    ) -> Result<u64, String> {
+        let Some(parent_dir_id) = parent.dir_id else {
+            return Ok(0);
+        };
         let sql = if filter == ResultFilter::All {
-            "SELECT COUNT(*) FROM entries WHERE entries.parent_path = ?1".to_owned()
+            "SELECT COUNT(*) FROM entries WHERE entries.parent_id = ?1".to_owned()
+        } else if self.subtree_mask_valid {
+            let predicate = filter_predicate_sql(filter, "entries");
+            let bit = filter.subtree_mask_bit();
+            format!(
+                "SELECT COUNT(*) FROM entries
+                  WHERE entries.parent_id = ?1
+                    AND ({predicate} OR (entries.subtree_mask & {bit}) != 0)"
+            )
         } else {
             let predicate = filter_predicate_sql(filter, "entries");
             let below = descendant_match_exists_sql(filter, "entries.path");
             format!(
                 "SELECT COUNT(*) FROM entries
-                  WHERE entries.parent_path = ?1
+                  WHERE entries.parent_id = ?1
                     AND ({predicate} OR {below})"
             )
         };
         let count: i64 = self
             .connection
-            .query_row(&sql, params![parent_path], |row| row.get(0))
+            .query_row(&sql, params![parent_dir_id], |row| row.get(0))
             .map_err(|error| error.to_string())?;
         nonnegative_i64(count, "result tree child count")
     }
 
     fn tree_children_rows(
         &self,
-        parent_path: &str,
+        parent: &EntryRecord,
         filter: ResultFilter,
         order: &str,
         offset: u64,
     ) -> Result<Vec<EntryRecord>, String> {
+        let Some(parent_dir_id) = parent.dir_id else {
+            return Ok(Vec::new());
+        };
         let offset = sql_i64(offset, "result tree child offset")?;
         let sql = if filter == ResultFilter::All {
+            let has_child_expr = if self.subtree_mask_valid {
+                format!(
+                    "(entries.subtree_mask & {}) != 0",
+                    filter.subtree_mask_bit()
+                )
+            } else {
+                "EXISTS (SELECT 1 FROM entries child WHERE child.parent_id = entries.dir_id)"
+                    .to_owned()
+            };
             format!(
                 "SELECT {ENTRY_COLUMNS},
-                        EXISTS (
-                            SELECT 1 FROM entries child
-                             WHERE child.parent_path = entries.path
-                        ) AS has_tree_children
+                        {has_child_expr} AS has_tree_children
                    FROM entries
-                  WHERE entries.parent_path = ?1
+                  WHERE entries.parent_id = ?1
+                  ORDER BY {order}
+                  LIMIT ?2 OFFSET ?3"
+            )
+        } else if self.subtree_mask_valid {
+            let predicate = filter_predicate_sql(filter, "entries");
+            let bit = filter.subtree_mask_bit();
+            format!(
+                "SELECT {ENTRY_COLUMNS},
+                        (entries.subtree_mask & {bit}) != 0 AS has_tree_children
+                   FROM entries
+                  WHERE entries.parent_id = ?1
+                    AND ({predicate} OR (entries.subtree_mask & {bit}) != 0)
                   ORDER BY {order}
                   LIMIT ?2 OFFSET ?3"
             )
@@ -1586,7 +1649,7 @@ impl ScanResultStore {
                 "SELECT {ENTRY_COLUMNS},
                         {below} AS has_tree_children
                    FROM entries
-                  WHERE entries.parent_path = ?1
+                  WHERE entries.parent_id = ?1
                     AND ({predicate} OR {below})
                   ORDER BY {order}
                   LIMIT ?2 OFFSET ?3"
@@ -1599,7 +1662,7 @@ impl ScanResultStore {
         let rows = statement
             .query_map(
                 params![
-                    parent_path,
+                    parent_dir_id,
                     sql_i64(RESULTS_PAGE_SIZE, "result tree page size")?,
                     offset
                 ],
@@ -1609,7 +1672,7 @@ impl ScanResultStore {
         let mut records = Vec::new();
         for row in rows {
             let (raw, has_children) = row.map_err(|error| error.to_string())?;
-            let mut record = decode_entry(raw, &self.root_path)?;
+            let mut record = decode_entry_with_parent(raw, &self.root_path, Some(&parent.path))?;
             record.has_visible_children = decode_bool(has_children, "tree child flag")?;
             records.push(record);
         }
@@ -1622,7 +1685,8 @@ impl ScanResultStore {
         filter: ResultFilter,
         parent_depth: u64,
     ) -> Result<ResultTreeChildRow, String> {
-        let record = self.tree_entry_filtered(&parent.path, filter)?;
+        let mut record = parent.clone();
+        record.has_visible_children = self.tree_has_filtered_children(parent, filter)?;
         let parent_logical_bytes = match parent.parent_path.as_deref() {
             Some(grandparent) => Some(
                 self.entry(grandparent)?
@@ -1647,28 +1711,27 @@ impl ScanResultStore {
         )
     }
 
-    /// Resolves the entry and its child flag under one filter, without touching
-    /// the selection temp tables or any whole-store context.
-    fn tree_entry_filtered(&self, path: &str, filter: ResultFilter) -> Result<EntryRecord, String> {
-        let mut record = self
-            .entry(path)?
-            .ok_or_else(|| format!("scan store tree entry is missing: {path}"))?;
-        record.has_visible_children = self.tree_has_filtered_children(path, filter)?;
-        Ok(record)
-    }
-
-    /// True when `path` has a direct child that matches `filter` or has a
-    /// matching descendant. The old parent-scoped context contained exactly
-    /// those direct children.
-    fn tree_has_filtered_children(&self, path: &str, filter: ResultFilter) -> Result<bool, String> {
+    /// True when `parent` has a direct child that matches `filter` or has a
+    /// matching descendant.
+    fn tree_has_filtered_children(
+        &self,
+        parent: &EntryRecord,
+        filter: ResultFilter,
+    ) -> Result<bool, String> {
+        if self.subtree_mask_valid {
+            return Ok((parent.subtree_mask & filter.subtree_mask_bit()) != 0);
+        }
+        let Some(parent_dir_id) = parent.dir_id else {
+            return Ok(false);
+        };
         if filter == ResultFilter::All {
             let sql = "SELECT EXISTS(
                          SELECT 1 FROM entries child
-                          WHERE child.parent_path = ?1
+                          WHERE child.parent_id = ?1
                      )";
             return self
                 .connection
-                .query_row(sql, params![path], |row| row.get::<_, i64>(0))
+                .query_row(sql, params![parent_dir_id], |row| row.get::<_, i64>(0))
                 .map(|value| value != 0)
                 .map_err(|error| error.to_string());
         }
@@ -1677,12 +1740,12 @@ impl ScanResultStore {
         let sql = format!(
             "SELECT EXISTS(
                  SELECT 1 FROM entries child
-                  WHERE child.parent_path = ?1
+                  WHERE child.parent_id = ?1
                     AND ({predicate} OR {below})
              )"
         );
         self.connection
-            .query_row(&sql, params![path], |row| row.get::<_, i64>(0))
+            .query_row(&sql, params![parent_dir_id], |row| row.get::<_, i64>(0))
             .map(|value| value != 0)
             .map_err(|error| error.to_string())
     }
@@ -2014,7 +2077,7 @@ impl ScanResultStore {
         filter: ResultFilter,
     ) -> Result<ResultTreeReveal, String> {
         let visible = self.tree_filter_matches(target, filter)
-            || self.filter_descendant_exists(&target.path, filter)?;
+            || self.filter_descendant_exists(target, filter)?;
         let relative_index = if visible {
             self.tree_relative_index_scoped(target, filter)?
         } else {
@@ -2028,10 +2091,17 @@ impl ScanResultStore {
         })
     }
 
-    fn filter_descendant_exists(&self, path: &str, filter: ResultFilter) -> Result<bool, String> {
+    fn filter_descendant_exists(
+        &self,
+        record: &EntryRecord,
+        filter: ResultFilter,
+    ) -> Result<bool, String> {
+        if self.subtree_mask_valid {
+            return Ok((record.subtree_mask & filter.subtree_mask_bit()) != 0);
+        }
         let sql = format!("SELECT {}", descendant_match_exists_sql(filter, "?1"));
         self.connection
-            .query_row(&sql, params![path], |row| row.get::<_, i64>(0))
+            .query_row(&sql, params![&record.path], |row| row.get::<_, i64>(0))
             .map(|value| value != 0)
             .map_err(|error| error.to_string())
     }
@@ -2041,26 +2111,37 @@ impl ScanResultStore {
         record: &EntryRecord,
         filter: ResultFilter,
     ) -> Result<Option<u64>, String> {
-        let Some(parent_path) = record.parent_path.as_deref() else {
+        let Some(parent_id) = record.parent_id else {
             return Ok(None);
         };
         let predicate = filter_predicate_sql(filter, "sibling");
-        let below = descendant_match_exists_sql(filter, "sibling.path");
-        let sql = format!(
-            "SELECT COUNT(*) FROM entries sibling
-              WHERE sibling.parent_path = ?1
-                AND ({predicate} OR {below})
-                AND (sibling.logical_bytes > ?2
-                     OR (sibling.logical_bytes = ?2 AND sibling.path < ?3))"
-        );
+        let sql = if self.subtree_mask_valid {
+            let bit = filter.subtree_mask_bit();
+            format!(
+                "SELECT COUNT(*) FROM entries sibling
+                  WHERE sibling.parent_id = ?1
+                    AND ({predicate} OR (sibling.subtree_mask & {bit}) != 0)
+                    AND (sibling.logical_bytes > ?2
+                         OR (sibling.logical_bytes = ?2 AND sibling.name < ?3))"
+            )
+        } else {
+            let below = descendant_match_exists_sql(filter, "sibling.path");
+            format!(
+                "SELECT COUNT(*) FROM entries sibling
+                  WHERE sibling.parent_id = ?1
+                    AND ({predicate} OR {below})
+                    AND (sibling.logical_bytes > ?2
+                         OR (sibling.logical_bytes = ?2 AND sibling.name < ?3))"
+            )
+        };
         let count: i64 = self
             .connection
             .query_row(
                 &sql,
                 params![
-                    parent_path,
+                    parent_id,
                     sql_i64(record.logical_bytes, "tree logical bytes")?,
-                    &record.path
+                    &record.name
                 ],
                 |row| row.get(0),
             )
@@ -2091,7 +2172,7 @@ impl ScanResultStore {
         let mut projection = self.collect_tree_projection(
             filter,
             expanded_paths,
-            root.logical_bytes,
+            &root,
             requested_page.saturating_mul(RESULTS_PAGE_SIZE),
             reveal_path,
         )?;
@@ -2101,7 +2182,7 @@ impl ScanResultStore {
             projection = self.collect_tree_projection(
                 filter,
                 expanded_paths,
-                root.logical_bytes,
+                &root,
                 page_index
                     .checked_mul(RESULTS_PAGE_SIZE)
                     .ok_or_else(|| "result tree page offset is too large".to_owned())?,
@@ -2173,14 +2254,22 @@ impl ScanResultStore {
         &self,
         filter: ResultFilter,
         expanded_paths: &HashSet<String>,
-        root_logical_bytes: u64,
+        root: &EntryRecord,
         page_start: u64,
         reveal_path: Option<&str>,
     ) -> Result<TreeProjection, String> {
         let page_end = page_start.saturating_add(RESULTS_PAGE_SIZE);
+        let Some(root_dir_id) = root.dir_id else {
+            return Ok(TreeProjection {
+                rows: Vec::new(),
+                total: 0,
+                reveal_index: None,
+            });
+        };
         let mut frames = vec![TreeFrame::new(
+            root_dir_id,
             self.root_path.clone(),
-            root_logical_bytes,
+            root.logical_bytes,
             0,
         )];
         let mut rows = Vec::new();
@@ -2193,9 +2282,10 @@ impl ScanResultStore {
                     frames.pop();
                     continue;
                 }
+                let parent_dir_id = frames[frame_index].parent_dir_id;
                 let parent_path = frames[frame_index].parent_path.clone();
                 let offset = frames[frame_index].next_offset;
-                let children = self.tree_child_page(&parent_path, filter, offset)?;
+                let children = self.tree_child_page(parent_dir_id, &parent_path, filter, offset)?;
                 if children.is_empty() {
                     frames[frame_index].exhausted = true;
                     continue;
@@ -2252,7 +2342,14 @@ impl ScanResultStore {
                         "result tree exceeds the maximum depth of {MAX_RESULT_TREE_DEPTH}"
                     ));
                 }
-                frames.push(TreeFrame::new(record.path, record.logical_bytes, row_depth));
+                if let Some(child_dir_id) = record.dir_id {
+                    frames.push(TreeFrame::new(
+                        child_dir_id,
+                        record.path,
+                        record.logical_bytes,
+                        row_depth,
+                    ));
+                }
             }
         }
 
@@ -2265,6 +2362,7 @@ impl ScanResultStore {
 
     fn tree_child_page(
         &self,
+        parent_dir_id: i64,
         parent_path: &str,
         filter: ResultFilter,
         offset: u64,
@@ -2282,13 +2380,23 @@ impl ScanResultStore {
             "EXISTS (SELECT 1 FROM temp.result_tree_context context
                      WHERE context.path = child.path)"
         };
+        let has_children_expr = if filter == ResultFilter::All && self.subtree_mask_valid {
+            format!(
+                "(entries.subtree_mask & {}) != 0",
+                filter.subtree_mask_bit()
+            )
+        } else {
+            format!(
+                "EXISTS (
+                    SELECT 1 FROM entries child
+                     WHERE child.parent_id = entries.dir_id
+                       AND {child_context_predicate}
+                )"
+            )
+        };
         let sql = format!(
             "SELECT {ENTRY_COLUMNS},
-                    EXISTS (
-                        SELECT 1 FROM entries child
-                         WHERE child.parent_path = entries.path
-                           AND {child_context_predicate}
-                    ) AS has_tree_children,
+                    {has_children_expr} AS has_tree_children,
                     EXISTS (
                         SELECT 1 FROM temp.result_tree_selected selected
                          WHERE selected.path = entries.path
@@ -2304,9 +2412,9 @@ impl ScanResultStore {
                          LIMIT 1
                     ) AS selection_root
                FROM entries
-              WHERE entries.parent_path = ?1
+              WHERE entries.parent_id = ?1
                 AND {context_predicate}
-              ORDER BY entries.logical_bytes DESC, entries.path ASC
+              ORDER BY entries.logical_bytes DESC, entries.name ASC
               LIMIT ?2 OFFSET ?3"
         );
         let mut statement = self
@@ -2316,7 +2424,7 @@ impl ScanResultStore {
         let rows = statement
             .query_map(
                 params![
-                    parent_path,
+                    parent_dir_id,
                     sql_i64(RESULTS_PAGE_SIZE, "result tree page size")?,
                     offset
                 ],
@@ -2327,7 +2435,7 @@ impl ScanResultStore {
         for row in rows {
             let (raw, has_children, selected, mixed, selection_root) =
                 row.map_err(|error| error.to_string())?;
-            let mut record = decode_entry(raw, &self.root_path)?;
+            let mut record = decode_entry_with_parent(raw, &self.root_path, Some(parent_path))?;
             record.has_visible_children = decode_bool(has_children, "tree child flag")?;
             record.selection_selected = decode_bool(selected, "tree selection flag")?;
             record.selection_mixed = decode_bool(mixed, "tree mixed-selection flag")?;
@@ -2337,7 +2445,17 @@ impl ScanResultStore {
         Ok(result)
     }
 
-    fn tree_has_children_query(&self, path: &str, filter: ResultFilter) -> Result<bool, String> {
+    fn tree_has_children_query(
+        &self,
+        record: &EntryRecord,
+        filter: ResultFilter,
+    ) -> Result<bool, String> {
+        let Some(dir_id) = record.dir_id else {
+            return Ok(false);
+        };
+        if filter == ResultFilter::All && self.subtree_mask_valid {
+            return Ok((record.subtree_mask & filter.subtree_mask_bit()) != 0);
+        }
         let context_predicate = if filter == ResultFilter::All {
             "1 = 1"
         } else {
@@ -2347,12 +2465,12 @@ impl ScanResultStore {
         let sql = format!(
             "SELECT EXISTS(
                  SELECT 1 FROM entries child
-                  WHERE child.parent_path = ?1
+                  WHERE child.parent_id = ?1
                     AND {context_predicate}
              )"
         );
         self.connection
-            .query_row(&sql, params![path], |row| row.get::<_, i64>(0))
+            .query_row(&sql, params![dir_id], |row| row.get::<_, i64>(0))
             .map(|value| value != 0)
             .map_err(|error| error.to_string())
     }
@@ -2361,7 +2479,7 @@ impl ScanResultStore {
         let mut record = self
             .entry(path)?
             .ok_or_else(|| format!("scan store tree entry is missing: {path}"))?;
-        record.has_visible_children = self.tree_has_children_query(path, filter)?;
+        record.has_visible_children = self.tree_has_children_query(&record, filter)?;
         self.populate_tree_selection(&mut record)?;
         Ok(record)
     }
@@ -2446,6 +2564,14 @@ impl ScanResultStore {
                 omission_reason: Some("incomplete"),
             });
         }
+        let Some(dir_id) = record.dir_id else {
+            return Ok(TreeOmission {
+                children_complete: true,
+                omitted_children_count: Some(0),
+                omitted_children_bytes: Some(0),
+                omission_reason: None,
+            });
+        };
         let (
             represented_bytes,
             child_folded_files,
@@ -2473,8 +2599,8 @@ impl ScanResultStore {
                             END
                         ), 0)
                    FROM entries
-                  WHERE parent_path = ?1",
-                params![&record.path],
+                  WHERE parent_id = ?1",
+                params![dir_id],
                 |row| {
                     Ok((
                         row.get(0)?,
@@ -2589,7 +2715,7 @@ impl ScanResultStore {
         record: &EntryRecord,
         filter: ResultFilter,
     ) -> Result<Option<u64>, String> {
-        let Some(parent_path) = record.parent_path.as_deref() else {
+        let Some(parent_id) = record.parent_id else {
             return Ok(None);
         };
         let context_predicate = if filter == ResultFilter::All {
@@ -2603,19 +2729,19 @@ impl ScanResultStore {
         }
         let sql = format!(
             "SELECT COUNT(*) FROM entries
-              WHERE parent_path = ?1
+              WHERE parent_id = ?1
                 AND {context_predicate}
                 AND (logical_bytes > ?2
-                     OR (logical_bytes = ?2 AND path < ?3))"
+                     OR (logical_bytes = ?2 AND name < ?3))"
         );
         let count: i64 = self
             .connection
             .query_row(
                 &sql,
                 params![
-                    parent_path,
+                    parent_id,
                     sql_i64(record.logical_bytes, "tree logical bytes")?,
-                    &record.path
+                    &record.name
                 ],
                 |row| row.get(0),
             )
@@ -2859,10 +2985,12 @@ impl ScanResultStore {
                           WHERE entries.parent_path IS NOT NULL
                      ),
                      unselected_ancestors(path) AS (
-                         SELECT entries.parent_path
+                         SELECT parent.path
                            FROM temp.result_tree_selected parent
-                          CROSS JOIN entries ON entries.parent_path = parent.path
-                          WHERE entries.visible = 1
+                           JOIN entries parent_entry ON parent_entry.path = parent.path
+                          CROSS JOIN entries ON entries.parent_id = parent_entry.dir_id
+                          WHERE parent_entry.dir_id IS NOT NULL
+                            AND entries.visible = 1
                             AND entries.deletion_authorized = 1
                             AND NOT EXISTS (
                                 SELECT 1 FROM temp.result_tree_selected selected
@@ -2962,11 +3090,44 @@ impl ScanResultStore {
 
     fn entry(&self, path: &str) -> Result<Option<EntryRecord>, String> {
         let sql = format!("SELECT {ENTRY_COLUMNS} FROM entries WHERE path = ?1 LIMIT 1");
-        self.connection
+        if let Some(raw) = self
+            .connection
             .query_row(&sql, params![path], raw_entry_from_row)
             .optional()
             .map_err(|error| error.to_string())?
-            .map(|raw| decode_entry(raw, &self.root_path))
+        {
+            return decode_entry(raw, &self.root_path).map(Some);
+        }
+        let path_ref = Path::new(path);
+        let (Some(parent), Some(name)) = (path_ref.parent(), path_ref.file_name()) else {
+            return Ok(None);
+        };
+        let parent_text = parent.to_string_lossy();
+        let parent_dir_id: Option<i64> = self
+            .connection
+            .query_row(
+                "SELECT dir_id FROM entries WHERE path = ?1 AND kind = 0 LIMIT 1",
+                params![parent_text.as_ref()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?
+            .flatten();
+        let Some(parent_dir_id) = parent_dir_id else {
+            return Ok(None);
+        };
+        let child_sql = format!(
+            "SELECT {ENTRY_COLUMNS} FROM entries WHERE parent_id = ?1 AND name = ?2 LIMIT 1"
+        );
+        self.connection
+            .query_row(
+                &child_sql,
+                params![parent_dir_id, name.to_string_lossy().as_ref()],
+                raw_entry_from_row,
+            )
+            .optional()
+            .map_err(|error| error.to_string())?
+            .map(|raw| decode_entry_with_parent(raw, &self.root_path, Some(parent_text.as_ref())))
             .transpose()
     }
 
@@ -3010,6 +3171,15 @@ impl ScanResultStore {
     }
 
     fn candidates_for(&self, directory: &EntryRecord) -> Result<CandidateSet, String> {
+        let Some(dir_id) = directory.dir_id else {
+            return Ok(CandidateSet {
+                positive: Vec::new(),
+                positive_count: 0,
+                positive_bytes: 0,
+                positive_source_items: 0,
+                zero_size_items: 0,
+            });
+        };
         let source_expression =
             "CASE WHEN kind = 0 THEN 1 + directories + notable_files + folded_files ELSE 1 END";
         let stats_sql = format!(
@@ -3019,7 +3189,7 @@ impl ScanResultStore {
                     COALESCE(SUM(CASE WHEN cleanup_bytes > 0 THEN {source_expression} ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN cleanup_bytes <= 0 THEN {source_expression} ELSE 0 END), 0),
                     COALESCE(SUM({source_expression}), 0)
-               FROM entries WHERE parent_path = ?1 AND visible = 1"
+               FROM entries WHERE parent_id = ?1 AND visible = 1"
         );
         let (
             _visible_count,
@@ -3030,7 +3200,7 @@ impl ScanResultStore {
             represented_source_items,
         ): (i64, i64, i64, i64, i64, i64) = self
             .connection
-            .query_row(&stats_sql, params![&directory.path], |row| {
+            .query_row(&stats_sql, params![dir_id], |row| {
                 Ok((
                     row.get(0)?,
                     row.get(1)?,
@@ -3055,8 +3225,8 @@ impl ScanResultStore {
                 "SELECT COALESCE(SUM(folded_files), 0),
                         COALESCE(SUM(folded_bytes), 0)
                    FROM entries
-                  WHERE parent_path = ?1 AND kind = 0 AND visible = 1",
-                params![&directory.path],
+                  WHERE parent_id = ?1 AND kind = 0 AND visible = 1",
+                params![dir_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .map_err(|error| error.to_string())?;
@@ -3169,18 +3339,23 @@ impl ScanResultStore {
             .checked_add(omitted_items)
             .ok_or_else(|| format!("treemap zero-size count overflow at {:?}", directory.path))?;
 
+        let has_visible_children_expr = if self.subtree_mask_valid {
+            "(entries.subtree_mask & 3) != 0"
+        } else {
+            "EXISTS (
+                SELECT 1 FROM entries child
+                 WHERE child.parent_id = entries.dir_id
+                   AND child.visible = 1
+            )"
+        };
         let mut statement = self
             .connection
             .prepare(&format!(
                 "SELECT {ENTRY_COLUMNS},
-                        EXISTS (
-                            SELECT 1 FROM entries child
-                             WHERE child.parent_path = entries.path
-                               AND child.visible = 1
-                        ) AS has_visible_children
+                        {has_visible_children_expr} AS has_visible_children
                    FROM entries
-                  WHERE parent_path = ?1 AND visible = 1 AND cleanup_bytes > 0
-                  ORDER BY cleanup_bytes DESC, path ASC
+                  WHERE parent_id = ?1 AND visible = 1 AND cleanup_bytes > 0
+                  ORDER BY cleanup_bytes DESC, name ASC
                   LIMIT ?2"
             ))
             .map_err(|error| error.to_string())?;
@@ -3189,10 +3364,7 @@ impl ScanResultStore {
             "treemap child limit",
         )?;
         let rows = statement
-            .query_map(
-                params![&directory.path, limit],
-                raw_entry_with_children_from_row,
-            )
+            .query_map(params![dir_id, limit], raw_entry_with_children_from_row)
             .map_err(|error| error.to_string())?;
         let mut positive = Vec::new();
         for row in rows {
@@ -3470,7 +3642,8 @@ const SELECTED_ENTRY_COLUMNS: &str =
         entries.counts_toward_unique, entries.directory_complete, entries.estimated,
         entries.notable_files, entries.directories, entries.folded_files,
         entries.folded_bytes, entries.unknown_gaps, entries.verdict,
-        entries.large, entries.stale, entries.deletion_authorized";
+        entries.large, entries.stale, entries.deletion_authorized,
+        entries.dir_id, entries.parent_id, entries.name, entries.subtree_mask";
 
 /// Builds the selection expression. Explicit includes drive their own branch,
 /// so one small include never scans the whole entries table. The filter branch
@@ -3478,16 +3651,17 @@ const SELECTED_ENTRY_COLUMNS: &str =
 /// concrete predicate so the planner can pick a partial index.
 fn selection_normalized_cte(predicate: Option<&str>, index_hint: Option<&str>) -> String {
     let excluded_cte = if predicate.is_some() {
-        "excluded(path) AS (
-             SELECT entries.path
+        "excluded(path, dir_id) AS (
+             SELECT entries.path, entries.dir_id
                FROM temp.selection_excludes requested
               CROSS JOIN entries ON requested.path = entries.path
               WHERE entries.visible = 1
              UNION
-             SELECT child.path
+             SELECT child.path, child.dir_id
                FROM excluded parent
-              CROSS JOIN entries child ON child.parent_path = parent.path
-              WHERE child.visible = 1
+              CROSS JOIN entries child ON child.parent_id = parent.dir_id
+              WHERE parent.dir_id IS NOT NULL
+                AND child.visible = 1
          ),
          "
     } else {
@@ -3513,17 +3687,18 @@ fn selection_normalized_cte(predicate: Option<&str>, index_hint: Option<&str>) -
     };
     format!(
         "WITH RECURSIVE
-         included(path) AS (
-             SELECT entries.path
+         included(path, dir_id) AS (
+             SELECT entries.path, entries.dir_id
                FROM temp.selection_includes requested
               CROSS JOIN entries ON requested.path = entries.path
               WHERE entries.visible = 1
                 AND entries.deletion_authorized = 1
              UNION
-             SELECT child.path
+             SELECT child.path, child.dir_id
                FROM included parent
-              CROSS JOIN entries child ON child.parent_path = parent.path
-              WHERE child.visible = 1
+              CROSS JOIN entries child ON child.parent_id = parent.dir_id
+              WHERE parent.dir_id IS NOT NULL
+                AND child.visible = 1
                 AND child.deletion_authorized = 1
          ),
          {excluded_cte}selected AS (
@@ -3909,7 +4084,8 @@ fn review_normalized_cte() -> &'static str {
                 entries.counts_toward_unique, entries.directory_complete, entries.estimated,
                 entries.notable_files, entries.directories, entries.folded_files,
                 entries.folded_bytes, entries.unknown_gaps, entries.verdict,
-                entries.large, entries.stale, entries.deletion_authorized
+                entries.large, entries.stale, entries.deletion_authorized,
+                entries.dir_id, entries.parent_id, entries.name, entries.subtree_mask
            FROM entries
            JOIN requested ON requested.path = entries.path
           WHERE entries.visible = 1
@@ -4046,11 +4222,15 @@ fn raw_entry_from_row(row: &Row<'_>) -> rusqlite::Result<RawEntryRecord> {
         large: row.get(19)?,
         stale: row.get(20)?,
         deletion_authorized: row.get(21)?,
+        dir_id: row.get(22)?,
+        parent_id: row.get(23)?,
+        name: row.get(24)?,
+        subtree_mask: row.get(25)?,
     })
 }
 
 fn raw_entry_with_children_from_row(row: &Row<'_>) -> rusqlite::Result<(RawEntryRecord, i64)> {
-    Ok((raw_entry_from_row(row)?, row.get(22)?))
+    Ok((raw_entry_from_row(row)?, row.get(26)?))
 }
 
 fn raw_tree_entry_from_row(
@@ -4058,11 +4238,26 @@ fn raw_tree_entry_from_row(
 ) -> rusqlite::Result<(RawEntryRecord, i64, i64, i64, Option<String>)> {
     Ok((
         raw_entry_from_row(row)?,
-        row.get(22)?,
-        row.get(23)?,
-        row.get(24)?,
-        row.get(25)?,
+        row.get(26)?,
+        row.get(27)?,
+        row.get(28)?,
+        row.get(29)?,
     ))
+}
+
+fn join_child_path(parent_path: &str, name: &str) -> String {
+    let separator = if parent_path.contains('\\') && !parent_path.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    let mut joined = String::with_capacity(parent_path.len() + 1 + name.len());
+    joined.push_str(parent_path);
+    if !parent_path.ends_with(separator) {
+        joined.push(separator);
+    }
+    joined.push_str(name);
+    joined
 }
 
 fn validate_entry_paths(
@@ -4083,7 +4278,25 @@ fn validate_entry_paths(
 }
 
 fn decode_entry(raw: RawEntryRecord, root_path: &str) -> Result<EntryRecord, String> {
-    validate_entry_paths(&raw.path, raw.parent_path.as_deref(), root_path)?;
+    decode_entry_with_parent(raw, root_path, None)
+}
+
+fn decode_entry_with_parent(
+    raw: RawEntryRecord,
+    root_path: &str,
+    known_parent_path: Option<&str>,
+) -> Result<EntryRecord, String> {
+    let (path, parent_path) = match (raw.path, raw.parent_path) {
+        (Some(path), parent_path) => (path, parent_path),
+        (None, Some(parent)) => (join_child_path(&parent, &raw.name), Some(parent)),
+        (None, None) => {
+            let parent = known_parent_path.ok_or_else(|| {
+                format!("scan store folded entry has no parent path: {}", raw.name)
+            })?;
+            (join_child_path(parent, &raw.name), Some(parent.to_owned()))
+        }
+    };
+    validate_entry_paths(&path, parent_path.as_deref(), root_path)?;
     let visible = decode_bool(raw.visible, "visibility")?;
     let verdict_safe = decode_bool(raw.verdict, "verdict")?;
     let large = decode_bool(raw.large, "large flag")?;
@@ -4094,9 +4307,15 @@ fn decode_entry(raw: RawEntryRecord, root_path: &str) -> Result<EntryRecord, Str
     let directory_complete = decode_bool(raw.directory_complete, "directory completeness")?;
     let estimated = decode_bool(raw.estimated, "estimate flag")?;
     let deletion_authorized = decode_bool(raw.deletion_authorized, "deletion authorization")?;
+    let subtree_mask = u8::try_from(raw.subtree_mask)
+        .map_err(|_| format!("scan store has invalid subtree mask {}", raw.subtree_mask))?;
     Ok(EntryRecord {
-        path: raw.path,
-        parent_path: raw.parent_path,
+        dir_id: raw.dir_id,
+        parent_id: raw.parent_id,
+        name: raw.name,
+        subtree_mask,
+        path,
+        parent_path,
         is_dir: decode_kind(raw.kind)?,
         visible,
         logical_bytes: nonnegative_i64(raw.logical_bytes, "logical bytes")?,
@@ -6157,15 +6376,26 @@ mod tests {
         counter.load(Ordering::Relaxed)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fixture_entry<'a>(
+        dir_id: Option<i64>,
+        parent_id: Option<i64>,
         path: &'a str,
         parent_path: Option<&'a str>,
         kind: i64,
         logical_bytes: u64,
         sequence: u64,
+        subtree_mask: u8,
     ) -> StoredEntry<'a> {
+        let name = path
+            .rsplit(['/', '\\'])
+            .find(|segment| !segment.is_empty())
+            .unwrap_or(path);
         StoredEntry {
-            path,
+            dir_id,
+            parent_id,
+            name,
+            path: Some(path),
             parent_path,
             sequence,
             kind,
@@ -6201,6 +6431,7 @@ mod tests {
             verdict: 1,
             large: false,
             stale: false,
+            subtree_mask,
         }
     }
 
@@ -6227,25 +6458,42 @@ mod tests {
         store
             .set_scan_context(&root, "", "darwin", 1_700_000_000, 90 * 86_400, 1_000_000)
             .expect("scan context");
+        let root_mask = if folders > 0 {
+            super::super::model::SUBTREE_MASK_HAS_CHILD | super::super::model::SUBTREE_MASK_SAFE
+        } else {
+            0
+        };
+        let folder_mask = if files_per_folder > 0 {
+            super::super::model::SUBTREE_MASK_HAS_CHILD | super::super::model::SUBTREE_MASK_SAFE
+        } else {
+            0
+        };
         store
             .insert_entry(&fixture_entry(
+                Some(1),
+                None,
                 &root,
                 None,
                 0,
                 folders * files_per_folder,
                 0,
+                root_mask,
             ))
             .expect("root entry");
         for folder in 0..folders {
+            let folder_dir_id = i64::try_from(folder + 2).expect("folder dir id");
             let folder_name = format!("dir-{folder:04}");
             let folder_path = fixture_path(&[&folder_name]);
             store
                 .insert_entry(&fixture_entry(
+                    Some(folder_dir_id),
+                    Some(1),
                     &folder_path,
                     Some(&root),
                     0,
                     files_per_folder,
                     folder + 1,
+                    folder_mask,
                 ))
                 .expect("folder entry");
             for file in 0..files_per_folder {
@@ -6253,11 +6501,14 @@ mod tests {
                 let file_path = child_path(std::path::Path::new(&folder_path), &[&file_name]);
                 store
                     .insert_entry(&fixture_entry(
+                        None,
+                        Some(folder_dir_id),
                         &file_path,
                         Some(&folder_path),
                         1,
                         1,
                         folder * files_per_folder + file + 2,
+                        0,
                     ))
                     .expect("file entry");
             }
@@ -6285,30 +6536,64 @@ mod tests {
         store
             .set_scan_context(root, "", "darwin", 1_700_000_000, 90 * 86_400, 1_000_000)
             .expect("scan context");
+        let root_mask = if folders > 0 {
+            super::super::model::SUBTREE_MASK_HAS_CHILD
+                | super::super::model::SUBTREE_MASK_SAFE
+                | if files_per_folder > 0 {
+                    super::super::model::SUBTREE_MASK_STALE
+                } else {
+                    0
+                }
+        } else {
+            0
+        };
+        let folder_mask = if files_per_folder > 0 {
+            super::super::model::SUBTREE_MASK_HAS_CHILD
+                | super::super::model::SUBTREE_MASK_SAFE
+                | super::super::model::SUBTREE_MASK_STALE
+        } else {
+            0
+        };
         store
-            .insert_entry(&fixture_entry(root, None, 0, folders * files_per_folder, 0))
+            .insert_entry(&fixture_entry(
+                Some(1),
+                None,
+                root,
+                None,
+                0,
+                folders * files_per_folder,
+                0,
+                root_mask,
+            ))
             .expect("root entry");
         for folder in 0..folders {
+            let folder_dir_id = i64::try_from(folder + 2).expect("folder dir id");
             let folder_name = format!("dir-{folder:04}");
             let folder_path = fixture_path(&[&folder_name]);
             store
                 .insert_entry(&fixture_entry(
+                    Some(folder_dir_id),
+                    Some(1),
                     &folder_path,
                     Some(root),
                     0,
                     files_per_folder,
                     folder + 1,
+                    folder_mask,
                 ))
                 .expect("folder entry");
             for file in 0..files_per_folder {
                 let file_name = format!("file-{file:04}.bin");
                 let file_path = child_path(std::path::Path::new(&folder_path), &[&file_name]);
                 let mut entry = fixture_entry(
+                    None,
+                    Some(folder_dir_id),
                     &file_path,
                     Some(&folder_path),
                     1,
                     1,
                     folder * files_per_folder + file + folders + 1,
+                    0,
                 );
                 entry.stale = true;
                 store.insert_entry(&entry).expect("stale file entry");
@@ -6740,7 +7025,7 @@ mod tests {
             .set_scan_context(root, "", "darwin", 1_700_000_000, 90 * 86_400, 1_000_000)
             .expect("scan context");
         store
-            .insert_entry(&fixture_entry(root, None, 0, 41, 0))
+            .insert_entry(&fixture_entry(Some(1), None, root, None, 0, 41, 0, 0))
             .expect("root");
 
         let insert_file = |store: &mut ScanStore,
@@ -6750,7 +7035,16 @@ mod tests {
                            visible: bool,
                            deletion_authorized: bool,
                            stale: bool| {
-            let mut entry = fixture_entry(path, Some(root), 1, cleanup_bytes, sequence);
+            let mut entry = fixture_entry(
+                None,
+                Some(1),
+                path,
+                Some(root),
+                1,
+                cleanup_bytes,
+                sequence,
+                0,
+            );
             entry.cleanup_bytes = cleanup_bytes;
             entry.visible = visible;
             entry.deletion_authorized = deletion_authorized;
@@ -7004,12 +7298,12 @@ mod tests {
             .set_scan_context(root, "", "darwin", 1_700_000_000, 90 * 86_400, 1_000_000)
             .expect("scan context");
         store
-            .insert_entry(&fixture_entry(root, None, 0, 10, 0))
+            .insert_entry(&fixture_entry(Some(1), None, root, None, 0, 10, 0, 0))
             .expect("root");
-        let mut stale_folder = fixture_entry(&folder, Some(root), 0, 10, 1);
+        let mut stale_folder = fixture_entry(Some(2), Some(1), &folder, Some(root), 0, 10, 1, 0);
         stale_folder.stale = true;
         store.insert_entry(&stale_folder).expect("stale folder");
-        let mut stale_child = fixture_entry(&child, Some(&folder), 1, 3, 2);
+        let mut stale_child = fixture_entry(None, Some(2), &child, Some(&folder), 1, 3, 2, 0);
         stale_child.stale = true;
         store.insert_entry(&stale_child).expect("stale child");
         store.finish().expect("finish store");
@@ -7048,10 +7342,10 @@ mod tests {
             .set_scan_context(root, "", "darwin", 1_700_000_000, 90 * 86_400, 1_000_000)
             .expect("scan context");
         store
-            .insert_entry(&fixture_entry(root, None, 0, 1, 0))
+            .insert_entry(&fixture_entry(Some(1), None, root, None, 0, 1, 0, 0))
             .expect("root");
         let old_bin = fixture_path(&["old.bin"]);
-        let mut stale = fixture_entry(&old_bin, Some(root), 1, 1, 1);
+        let mut stale = fixture_entry(None, Some(1), &old_bin, Some(root), 1, 1, 1, 0);
         stale.stale = true;
         store.insert_entry(&stale).expect("stale file");
         store

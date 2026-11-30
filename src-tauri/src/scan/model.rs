@@ -73,6 +73,14 @@ pub struct AgeBand {
     pub bytes: u64,
 }
 
+/// Bitmask constants tracking whether a directory has strict descendants
+/// matching each UI filter (plus bit 4 for any direct child).
+pub(crate) const SUBTREE_MASK_SAFE: u8 = 1 << 0;
+pub(crate) const SUBTREE_MASK_REVIEW: u8 = 1 << 1;
+pub(crate) const SUBTREE_MASK_LARGE: u8 = 1 << 2;
+pub(crate) const SUBTREE_MASK_STALE: u8 = 1 << 3;
+pub(crate) const SUBTREE_MASK_HAS_CHILD: u8 = 1 << 4;
+
 /// A directory with recursive rollups plus direct-level folding detail.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DirNode {
@@ -104,6 +112,12 @@ pub struct DirNode {
     pub estimated: bool,
     /// Subdirectories and notable files directly inside this directory.
     pub children: Vec<TreeNode>,
+    /// Backend-only bitmask of filter-matching strict descendants.
+    #[serde(skip)]
+    pub(crate) subtree_mask: u8,
+    /// Backend-only bitmask of this directory's own visible filter flags.
+    #[serde(skip)]
+    pub(crate) self_mask: u8,
 }
 
 /// A node in the folded result tree.
@@ -154,6 +168,8 @@ impl DirNode {
             unknown_gaps: 0,
             estimated: false,
             children: Vec::new(),
+            subtree_mask: 0,
+            self_mask: 0,
         }
     }
 
@@ -174,6 +190,7 @@ impl DirNode {
             self.age_bands[i].bytes = self.age_bands[i].bytes.saturating_add(band.bytes);
         }
         self.unknown_gaps = self.unknown_gaps.saturating_add(child.unknown_gaps);
+        self.subtree_mask |= SUBTREE_MASK_HAS_CHILD | child.subtree_mask | child.self_mask;
     }
 
     /// Merge a completed child directory and retain its tree node.

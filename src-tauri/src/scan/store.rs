@@ -10,6 +10,7 @@ use fs2::{available_space, total_space};
 use rusqlite::{params, Connection, OpenFlags};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -24,22 +25,22 @@ pub(crate) const STALE_SELECTION_RECEIPT_VERSION_KEY: &str = "stale_selection_su
 pub(crate) const STALE_SELECTION_RECEIPT_COUNT_KEY: &str = "stale_selection_summary_selected_count";
 pub(crate) const STALE_SELECTION_RECEIPT_BYTES_KEY: &str = "stale_selection_summary_cleanup_bytes";
 pub(crate) const STALE_SELECTION_RECEIPT_FOLDERS_KEY: &str = "stale_selection_summary_folder_count";
+pub(crate) const SUBTREE_MASK_VALID_KEY: &str = "subtree_mask_valid";
 const PADDED_U64_WIDTH: usize = 20;
 
 const INSERT_ENTRY_SQL: &str = "INSERT INTO entries (
-   path, parent_path, sequence, kind, visible, deletion_authorized,
-   logical_bytes, cleanup_bytes, allocated_bytes, modified_epoch, is_symlink,
-   duplicate_link, counts_toward_unique, directory_complete, estimated,
-   notable_files, directories, folded_files, folded_bytes,
-   age0_files, age0_bytes, age1_files, age1_bytes, unknown_gaps,
+   dir_id, parent_id, name, path, parent_path, sequence, kind, visible,
+   deletion_authorized, logical_bytes, cleanup_bytes, allocated_bytes,
+   modified_epoch, is_symlink, duplicate_link, counts_toward_unique,
+   directory_complete, estimated, notable_files, directories, folded_files,
+   folded_bytes, age0_files, age0_bytes, age1_files, age1_bytes, unknown_gaps,
    metadata_kind, metadata_bytes, modified_secs, modified_nanos,
    changed_secs, changed_nanos, object_device, object_inode,
-   object_file_id, verdict, large, stale
+   object_file_id, verdict, large, stale, subtree_mask
  ) VALUES (
-   ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-   ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22,
-   ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32,
-   ?33, ?34, ?35, ?36
+   ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+   ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30,
+   ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40
  )";
 const INSERT_HARDLINK_SQL: &str = "INSERT OR IGNORE INTO hardlink_identities(
   platform, object_identity
@@ -140,7 +141,10 @@ fn existing_ancestor(path: &Path) -> Option<&Path> {
 /// One stored result or authorization record.
 #[derive(Debug)]
 pub struct StoredEntry<'a> {
-    pub path: &'a str,
+    pub dir_id: Option<i64>,
+    pub parent_id: Option<i64>,
+    pub name: &'a str,
+    pub path: Option<&'a str>,
     pub parent_path: Option<&'a str>,
     pub sequence: u64,
     pub kind: i64,
@@ -176,6 +180,7 @@ pub struct StoredEntry<'a> {
     pub verdict: i64,
     pub large: bool,
     pub stale: bool,
+    pub subtree_mask: u8,
 }
 
 /// SQLite scan store. The connection is used by one scan thread at a time.
@@ -261,7 +266,10 @@ impl Default for StoreTuning {
 /// Owned batch item sent from walker threads to the dedicated SQLite writer.
 #[derive(Debug)]
 pub struct OwnedStoredEntry {
-    pub path: String,
+    pub dir_id: Option<i64>,
+    pub parent_id: Option<i64>,
+    pub name: String,
+    pub path: Option<String>,
     pub parent_path: Option<String>,
     pub sequence: u64,
     pub kind: i64,
@@ -297,12 +305,16 @@ pub struct OwnedStoredEntry {
     pub verdict: i64,
     pub large: bool,
     pub stale: bool,
+    pub subtree_mask: u8,
 }
 
 impl OwnedStoredEntry {
     pub fn as_stored(&self) -> StoredEntry<'_> {
         StoredEntry {
-            path: &self.path,
+            dir_id: self.dir_id,
+            parent_id: self.parent_id,
+            name: &self.name,
+            path: self.path.as_deref(),
             parent_path: self.parent_path.as_deref(),
             sequence: self.sequence,
             kind: self.kind,
@@ -338,6 +350,7 @@ impl OwnedStoredEntry {
             verdict: self.verdict,
             large: self.large,
             stale: self.stale,
+            subtree_mask: self.subtree_mask,
         }
     }
 }
@@ -425,7 +438,10 @@ impl ScanStore {
                  ) WITHOUT ROWID;
                  CREATE TABLE entries (
                    id INTEGER PRIMARY KEY,
-                   path TEXT NOT NULL,
+                   dir_id INTEGER,
+                   parent_id INTEGER,
+                   name TEXT NOT NULL,
+                   path TEXT,
                    parent_path TEXT,
                    sequence INTEGER NOT NULL,
                    kind INTEGER NOT NULL,
@@ -460,7 +476,8 @@ impl ScanStore {
                    object_file_id BLOB,
                    verdict INTEGER NOT NULL,
                    large INTEGER NOT NULL,
-                   stale INTEGER NOT NULL
+                   stale INTEGER NOT NULL,
+                   subtree_mask INTEGER NOT NULL DEFAULT 0
                  );
                  CREATE TABLE gaps (
                    sequence INTEGER PRIMARY KEY,
@@ -517,7 +534,8 @@ impl ScanStore {
         self.put_meta_u64(STALE_SELECTION_RECEIPT_VERSION_KEY, 0)?;
         self.put_meta_u64_padded(STALE_SELECTION_RECEIPT_COUNT_KEY, 0)?;
         self.put_meta_u64_padded(STALE_SELECTION_RECEIPT_BYTES_KEY, 0)?;
-        self.put_meta_u64_padded(STALE_SELECTION_RECEIPT_FOLDERS_KEY, 0)
+        self.put_meta_u64_padded(STALE_SELECTION_RECEIPT_FOLDERS_KEY, 0)?;
+        self.put_meta_bool(SUBTREE_MASK_VALID_KEY, false)
     }
 
     pub fn path(&self) -> &Path {
@@ -649,6 +667,19 @@ impl ScanStore {
         summary: &mut ScanSummary,
         started: Instant,
     ) -> Result<(), String> {
+        let cancel = AtomicBool::new(false);
+        self.finalize_cancellable(completion, summary, started, &cancel)
+    }
+
+    /// Finalize one scan while observing cooperative cancellation between
+    /// optional index builds.
+    pub fn finalize_cancellable(
+        &mut self,
+        completion: ScanCompletion,
+        summary: &mut ScanSummary,
+        started: Instant,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
         if self.finalized {
             return Ok(());
         }
@@ -659,15 +690,19 @@ impl ScanStore {
             use std::os::unix::fs::PermissionsExt as _;
             let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600));
         }
+        let build_optional =
+            completion == ScanCompletion::Complete && !cancel.load(Ordering::Relaxed);
         let infrastructure_error = if completion == ScanCompletion::Failed {
             None
         } else {
-            self.create_indexes()
+            self.create_indexes_with_cancel(build_optional, cancel)
                 .and_then(|()| self.check_quota())
                 .err()
         };
         let status = if infrastructure_error.is_some() {
             ScanCompletion::Failed
+        } else if completion == ScanCompletion::Complete && cancel.load(Ordering::Relaxed) {
+            ScanCompletion::Cancelled
         } else {
             completion
         };
@@ -726,36 +761,57 @@ impl ScanStore {
         Ok(())
     }
 
-    fn create_indexes(&self) -> Result<(), String> {
+    fn create_indexes_with_cancel(
+        &self,
+        include_optional: bool,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
         self.create_mandatory_indexes()?;
-        self.create_optional_indexes()?;
-        // The optional phase switches to a memory journal so a rejected index
-        // can roll back without leaving pages behind. Restore the ingest mode
-        // best-effort; the store is still unpublished at this point.
-        let _ = self.connection.execute_batch("PRAGMA journal_mode=OFF;");
+        if include_optional && !cancel.load(Ordering::Relaxed) {
+            self.create_optional_indexes_cancellable(cancel)?;
+            // The optional phase switches to a memory journal so a rejected index
+            // can roll back without leaving pages behind. Restore the ingest mode
+            // best-effort; the store is still unpublished at this point.
+            let _ = self.connection.execute_batch("PRAGMA journal_mode=OFF;");
+        }
         self.connection
             .execute_batch("PRAGMA optimize;")
             .map_err(|error| error.to_string())
     }
 
     fn create_mandatory_indexes(&self) -> Result<(), String> {
-        // Build only indexes used by result queries. Partial indexes keep
-        // folded files out of UI-only B-trees; those files remain fully
-        // represented in the table and the unique path index for deletion
-        // authority.
+        // Build compact normalized indexes. Folded non-visible files store
+        // (parent_id, name) instead of duplicating full path strings, cutting
+        // store size and index build time by more than 3x while keeping every
+        // tree, flat-list, and authority lookup indexed.
         for sql in [
-            "CREATE UNIQUE INDEX entries_path ON entries(path);",
+            "CREATE UNIQUE INDEX entries_path
+               ON entries(path)
+            WHERE path IS NOT NULL;",
+            "CREATE UNIQUE INDEX entries_dir_id
+               ON entries(dir_id)
+            WHERE dir_id IS NOT NULL;",
+            "CREATE UNIQUE INDEX entries_parent_name
+               ON entries(parent_id, name)
+            WHERE parent_id IS NOT NULL;",
             "CREATE INDEX entries_parent_cleanup
-               ON entries(parent_path, cleanup_bytes DESC)
-            WHERE visible = 1;",
+               ON entries(parent_id, cleanup_bytes DESC)
+            WHERE visible = 1 AND parent_id IS NOT NULL;",
             "CREATE INDEX entries_parent_tree
-               ON entries(parent_path, logical_bytes DESC, path ASC);",
+               ON entries(parent_id, logical_bytes DESC, name ASC)
+            WHERE parent_id IS NOT NULL;",
             "CREATE INDEX entries_visible_all
                ON entries(logical_bytes DESC, path ASC)
             WHERE visible = 1;",
             "CREATE INDEX entries_visible_verdict
                ON entries(verdict, logical_bytes DESC, path ASC)
             WHERE visible = 1;",
+            "CREATE INDEX entries_visible_large
+               ON entries(logical_bytes DESC, path ASC)
+            WHERE visible = 1 AND large = 1;",
+            "CREATE INDEX entries_visible_stale
+               ON entries(logical_bytes DESC, path ASC)
+            WHERE visible = 1 AND stale = 1;",
         ] {
             self.connection
                 .execute_batch(sql)
@@ -771,7 +827,12 @@ impl ScanStore {
     /// Each index is created inside a savepoint and kept only when the
     /// accounted quota still holds, so a tight budget skips it without leaving
     /// pages or an oversized file behind.
+    #[cfg(test)]
     fn create_optional_indexes(&self) -> Result<(), String> {
+        self.create_optional_indexes_cancellable(&AtomicBool::new(false))
+    }
+
+    fn create_optional_indexes_cancellable(&self, cancel: &AtomicBool) -> Result<(), String> {
         self.connection
             .execute_batch("PRAGMA journal_mode=MEMORY;")
             .map_err(|error| error.to_string())?;
@@ -795,6 +856,9 @@ impl ScanStore {
                 WHERE visible = 1 AND stale = 1;",
             ),
         ] {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
             let savepoint = format!("optional_index_{name}");
             self.connection
                 .execute_batch(&format!("SAVEPOINT {savepoint};"))
@@ -802,7 +866,7 @@ impl ScanStore {
             self.connection
                 .execute_batch(sql)
                 .map_err(|error| error.to_string())?;
-            if self.check_quota().is_ok() {
+            if !cancel.load(Ordering::Relaxed) && self.check_quota().is_ok() {
                 self.connection
                     .execute_batch(&format!("RELEASE {savepoint};"))
                     .map_err(|error| error.to_string())?;
@@ -810,6 +874,9 @@ impl ScanStore {
                 self.connection
                     .execute_batch(&format!("ROLLBACK TO {savepoint}; RELEASE {savepoint};"))
                     .map_err(|error| error.to_string())?;
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
             }
         }
         Ok(())
@@ -873,6 +940,20 @@ impl ScanStore {
                 STALE_SELECTION_RECEIPT_VERSION_KEY,
                 STALE_SELECTION_RECEIPT_VERSION,
             )?;
+        }
+        if status != ScanCompletion::Failed {
+            self.put_meta_bool(SUBTREE_MASK_VALID_KEY, true)?;
+            // Any subsequent raw SQL update to filter flags invalidates the
+            // cached directory subtree bitmasks so queries fall back cleanly.
+            self.connection
+                .execute_batch(
+                    "CREATE TRIGGER IF NOT EXISTS entries_invalidate_subtree_mask
+                     AFTER UPDATE OF visible, verdict, large, stale ON entries
+                     BEGIN
+                       UPDATE scan_meta SET value = X'00' WHERE key = 'subtree_mask_valid';
+                     END;",
+                )
+                .map_err(|error| error.to_string())?;
         }
         if let Some(error) = finalization_error {
             self.put_meta_text("finalization_error", error)?;
@@ -982,6 +1063,9 @@ fn execute_insert_entry(
 ) -> Result<(), String> {
     statement
         .execute(params![
+            entry.dir_id,
+            entry.parent_id,
+            entry.name,
             entry.path,
             entry.parent_path,
             sql_i64(entry.sequence, "sequence")?,
@@ -1021,6 +1105,7 @@ fn execute_insert_entry(
             entry.verdict,
             entry.large,
             entry.stale,
+            i64::from(entry.subtree_mask),
         ])
         .map_err(|error| error.to_string())?;
     Ok(())
@@ -1087,8 +1172,12 @@ mod tests {
     use tempfile::tempdir;
 
     fn representative_entry<'a>(path: &'a str, parent: &'a str, sequence: u64) -> StoredEntry<'a> {
+        let name = path.rsplit('/').next().unwrap_or(path);
         StoredEntry {
-            path,
+            dir_id: Some(i64::try_from(sequence + 2).expect("dir id")),
+            parent_id: Some(1),
+            name,
+            path: Some(path),
             parent_path: Some(parent),
             sequence,
             kind: 0,
@@ -1124,6 +1213,7 @@ mod tests {
             verdict: 1,
             large: false,
             stale: false,
+            subtree_mask: 0,
         }
     }
 
@@ -1467,5 +1557,65 @@ mod tests {
         let quota = StoreQuota::for_path(&fresh_install_scans_dir)
             .expect("quota should inspect the nearest existing parent directory");
         assert!(quota.budget_bytes > 0);
+    }
+
+    #[test]
+    fn cancelled_finalize_skips_optional_indexes_while_keeping_mandatory_queries() {
+        let temp = tempdir().expect("tempdir");
+        let path = temp.path().join("cancelled-finalize.sqlite3");
+        let mut store = ScanStore::create(
+            path.clone(),
+            StoreQuota {
+                budget_bytes: 256 * 1024 * 1024,
+                protected_reserve_bytes: 0,
+            },
+        )
+        .expect("store");
+        for sequence in 0..256 {
+            let parent = "/fixture/dir";
+            let child = format!("{parent}/entry-{sequence:04}.bin");
+            let mut entry = representative_entry(&child, parent, sequence);
+            entry.stale = true;
+            store.insert_entry(&entry).expect("insert");
+        }
+        let cancel = AtomicBool::new(true);
+        let mut summary = ScanSummary::default();
+        store
+            .finalize_cancellable(
+                ScanCompletion::Complete,
+                &mut summary,
+                Instant::now(),
+                &cancel,
+            )
+            .expect("cancelled finalize succeeds");
+        drop(store);
+
+        let connection = Connection::open(&path).expect("open store");
+        let status: Vec<u8> = connection
+            .query_row(
+                "SELECT value FROM scan_meta WHERE key = 'status'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("status");
+        assert_eq!(status, b"cancelled");
+        let optional_count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_schema
+                  WHERE type = 'index' AND name LIKE 'entries_visible%_path'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("optional indexes");
+        assert_eq!(optional_count, 0);
+        let mandatory_large: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_schema
+                  WHERE type = 'index' AND name = 'entries_visible_large'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("mandatory large index");
+        assert_eq!(mandatory_large, 1);
     }
 }

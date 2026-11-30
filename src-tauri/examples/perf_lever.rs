@@ -134,6 +134,8 @@ fn main() {
     assert!(!warmup.cancelled, "warmup scan cancelled unexpectedly");
 
     let mut scan_ms = Vec::with_capacity(runs);
+    let mut walk_ms_samples = Vec::with_capacity(runs);
+    let mut finalize_ms_samples = Vec::with_capacity(runs);
     let mut rates = Vec::with_capacity(runs);
     let mut store_sizes = Vec::with_capacity(runs);
     let mut expected_entries = warmup.entries_seen;
@@ -143,9 +145,24 @@ fn main() {
 
     for i in 0..runs {
         let started = Instant::now();
-        let result =
-            run_scan_to_store(&opts, &cancel, &mut |_| {}, &store_path, quota).expect("scan run");
+        let mut finalizing_at: Option<Instant> = None;
+        let result = run_scan_to_store(
+            &opts,
+            &cancel,
+            &mut |p| {
+                if p.phase == "finalizing" && finalizing_at.is_none() {
+                    finalizing_at = Some(Instant::now());
+                }
+            },
+            &store_path,
+            quota,
+        )
+        .expect("scan run");
         let elapsed = started.elapsed();
+        let walk_dur = finalizing_at
+            .map(|t| t.saturating_duration_since(started))
+            .unwrap_or(elapsed);
+        let fin_dur = elapsed.saturating_sub(walk_dur);
         assert!(!result.cancelled, "timed scan {i} cancelled");
         assert_eq!(result.entries_seen, expected_entries, "entry count drift");
         assert_eq!(
@@ -160,6 +177,8 @@ fn main() {
         let rate = result.entries_seen as f64 / elapsed.as_secs_f64();
         let bytes = std::fs::metadata(&store_path).map(|m| m.len()).unwrap_or(0);
         scan_ms.push(ms);
+        walk_ms_samples.push(walk_dur.as_millis());
+        finalize_ms_samples.push(fin_dur.as_millis());
         rates.push(rate);
         store_sizes.push(bytes as u128);
     }
@@ -167,6 +186,8 @@ fn main() {
     let med_ms = median_u128(&scan_ms);
     let min_ms = scan_ms.iter().copied().min().unwrap_or(0);
     let max_ms = scan_ms.iter().copied().max().unwrap_or(0);
+    let med_walk = median_u128(&walk_ms_samples);
+    let med_fin = median_u128(&finalize_ms_samples);
     let med_rate = median_f64(&rates);
     let min_rate = rates.iter().copied().fold(f64::INFINITY, f64::min);
     let max_rate = rates.iter().copied().fold(0.0_f64, f64::max);
@@ -174,7 +195,7 @@ fn main() {
     let bytes_per_entry = med_store as f64 / expected_entries.max(1) as f64;
 
     println!(
-        "scan runs={runs} entries={expected_entries} dirs={expected_dirs} bytes={expected_bytes} gaps={expected_gaps} median_ms={med_ms} range_ms={min_ms}..{max_ms} median_eps={med_rate:.0} range_eps={min_rate:.0}..{max_rate:.0} store_bytes={med_store} bytes_per_entry={bytes_per_entry:.1}"
+        "scan runs={runs} entries={expected_entries} dirs={expected_dirs} bytes={expected_bytes} gaps={expected_gaps} median_ms={med_ms} (walk={med_walk} fin={med_fin}) range_ms={min_ms}..{max_ms} median_eps={med_rate:.0} range_eps={min_rate:.0}..{max_rate:.0} store_bytes={med_store} bytes_per_entry={bytes_per_entry:.1}"
     );
 
     let root_path = dunce::canonicalize(&target)
@@ -276,5 +297,9 @@ fn main() {
         }
     }
 
-    let _ = std::fs::remove_file(&store_path);
+    if std::env::var_os("PANGKAS_BENCH_KEEP_STORE").is_none() {
+        let _ = std::fs::remove_file(&store_path);
+    } else {
+        println!("kept_store={}", store_path.display());
+    }
 }
