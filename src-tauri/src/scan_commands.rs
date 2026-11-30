@@ -16,7 +16,7 @@ use crate::scan::results::{
     CleanupReviewBatch, HierarchicalTreemapView, ResultFilter, ResultPage, ResultReadySnapshot,
     ResultSelection, ResultSelectionView, ResultTreeChildPage, ResultTreeChildrenQuery,
     ResultTreeQuery, ResultTreeReveal, ResultTreeSelectionStatus, ResultTreeSelectionView,
-    ResultTreeWindow, ScanResultStore, TreemapDetail,
+    ResultTreeWindow, ScanResultStore, ScanResultStorePool, TreemapDetail,
 };
 use crate::scan::store::{remove_store_files, StoreQuota, STORE_SIDECAR_SUFFIXES};
 use crate::scan::{run_scan, run_scan_to_store, Progress, ScanOptions};
@@ -42,10 +42,22 @@ struct ScanState {
     authority: Option<ScanAuthorization>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct StoredScan {
     scan_id: String,
     store_path: PathBuf,
+    pool: Arc<ScanResultStorePool>,
+}
+
+impl StoredScan {
+    fn new(scan_id: String, store_path: PathBuf) -> Self {
+        let pool = ScanResultStorePool::new(store_path.clone());
+        Self {
+            scan_id,
+            store_path,
+            pool,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -81,7 +93,9 @@ impl ScanRegistry {
         }
         let flag = Arc::new(AtomicBool::new(false));
         guard.active = Some(flag.clone());
-        guard.latest = None;
+        if let Some(previous_session) = guard.latest.take() {
+            previous_session.pool.close();
+        }
         guard.authority = None;
         flag
     }
@@ -470,7 +484,7 @@ fn with_result_store<T>(
 ) -> Result<T, String> {
     let _operation = registry.acquire_read_operation()?;
     let session = registry.latest_session(scan_id)?;
-    let store = ScanResultStore::open(&session.store_path)?;
+    let store = session.pool.checkout()?;
     action(&store)
 }
 
@@ -554,10 +568,10 @@ pub async fn start_scan(
         .map_err(|error| error.to_string())??;
 
     let scan_id = uuid::Uuid::new_v4().simple().to_string();
-    let session = StoredScan {
-        scan_id: scan_id.clone(),
-        store_path: scans_dir.join(format!("{scan_id}.sqlite")),
-    };
+    let session = StoredScan::new(
+        scan_id.clone(),
+        scans_dir.join(format!("{scan_id}.sqlite")),
+    );
     let flag = registry.begin();
     let emit_app = app.clone();
     let thread_flag = flag.clone();
@@ -962,10 +976,7 @@ mod tests {
     fn completed_store_session_is_published_with_its_authority() {
         let registry = ScanRegistry::default();
         let flag = registry.begin();
-        let session = StoredScan {
-            scan_id: "latest".to_owned(),
-            store_path: PathBuf::from("/tmp/latest.sqlite"),
-        };
+        let session = StoredScan::new("latest".to_owned(), PathBuf::from("/tmp/latest.sqlite"));
         finish_registered_scan_with_session(
             &registry,
             &flag,
@@ -1062,10 +1073,7 @@ mod tests {
             &registry,
             &first,
             Ok(()),
-            Some(StoredScan {
-                scan_id: "superseded".to_owned(),
-                store_path: path.clone(),
-            }),
+            Some(StoredScan::new("superseded".to_owned(), path.clone())),
             None,
             || {},
         )

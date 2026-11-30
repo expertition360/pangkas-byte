@@ -3,17 +3,20 @@
 use super::authority::{validate_metadata_path, validate_parent_path};
 pub use super::classifier::CleanupReviewItem;
 use super::classifier::{Classifier, TriageItem};
+use super::hardware::HardwareProfile;
 use super::model::{Gap, GapStatus};
 use super::store::{
-    open_read_only, read_meta, STALE_SELECTION_RECEIPT_BYTES_KEY,
+    open_read_only, open_read_only_with_cache, read_meta, STALE_SELECTION_RECEIPT_BYTES_KEY,
     STALE_SELECTION_RECEIPT_COUNT_KEY, STALE_SELECTION_RECEIPT_FOLDERS_KEY,
     STALE_SELECTION_RECEIPT_VERSION, STALE_SELECTION_RECEIPT_VERSION_KEY, SUBTREE_MASK_VALID_KEY,
 };
 use rusqlite::{params, Connection, Row};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::collections::HashSet;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 pub const RESULTS_PAGE_SIZE: u64 = 100;
 pub const CLEANUP_REVIEW_BATCH_SIZE: u64 = 100;
@@ -637,10 +640,202 @@ fn hidden_candidate_items(source_items: u64) -> Result<u64, String> {
         .ok_or_else(|| "treemap candidate source-item count is invalid".to_owned())
 }
 
+#[derive(Clone)]
+struct SharedStoreMetadata {
+    classifier: Arc<Classifier>,
+    root_path: String,
+    cancelled: bool,
+    subtree_mask_valid: bool,
+    policy_skips: u64,
+    gap_count: u64,
+    gap_overflow: u64,
+    root_unknown_gaps: u64,
+}
+
+impl SharedStoreMetadata {
+    fn load(connection: &Connection) -> Result<Self, String> {
+        let status = meta_text(connection, "status")?;
+        let complete = meta_bool(connection, "complete")?;
+        let cancelled = meta_bool(connection, "cancelled")?;
+        let expected_complete = status == "complete";
+        let expected_cancelled = status == "cancelled";
+        if (!expected_complete && !expected_cancelled) || complete != expected_complete {
+            return Err("scan store is not a queryable terminal result".to_owned());
+        }
+        if cancelled != expected_cancelled {
+            return Err("scan store cancellation metadata is inconsistent".to_owned());
+        }
+
+        let root_path = meta_text(connection, "target")?;
+        let home_path = meta_text(connection, "home_path")?;
+        validate_metadata_path(&root_path, "target")?;
+        if !home_path.is_empty() {
+            validate_metadata_path(&home_path, "home_path")?;
+        }
+        let platform = meta_text(connection, "platform")?;
+        if !matches!(platform.as_str(), "darwin" | "linux" | "win32") {
+            return Err(format!("scan store has unsupported platform '{platform}'"));
+        }
+        let now_epoch_secs = meta_i64(connection, "now_epoch_secs")?;
+        let now_epoch_secs = u64::try_from(now_epoch_secs)
+            .map_err(|_| "scan store has a negative now_epoch_secs".to_owned())?;
+        let stale_secs = meta_u64(connection, "stale_secs")?;
+        let large_bytes = meta_u64(connection, "large_bytes")?;
+        let policy_skips = meta_u64(connection, "policy_skips")?;
+        let gap_count = meta_u64(connection, "gap_count")?;
+        let gap_overflow = meta_u64(connection, "gap_overflow")?;
+        let root_unknown_gaps = meta_u64(connection, "root_unknown_gaps")?;
+        let subtree_mask_valid = meta_bool(connection, SUBTREE_MASK_VALID_KEY).unwrap_or(false);
+
+        Ok(Self {
+            classifier: Arc::new(Classifier::new(
+                home_path,
+                platform,
+                now_epoch_secs,
+                stale_secs,
+                large_bytes,
+            )),
+            root_path,
+            cancelled,
+            subtree_mask_valid,
+            policy_skips,
+            gap_count,
+            gap_overflow,
+            root_unknown_gaps,
+        })
+    }
+}
+
+/// Bounded read-only SQLite connection pool sharing parsed metadata and one
+/// compiled [`Classifier`] across UI IPC queries for a single scan store.
+pub struct ScanResultStorePool {
+    store_path: PathBuf,
+    max_idle: usize,
+    read_cache_kib: u64,
+    state: Mutex<ResultStorePoolState>,
+}
+
+struct ResultStorePoolState {
+    closed: bool,
+    metadata: Option<Arc<SharedStoreMetadata>>,
+    idle: Vec<ScanResultStore>,
+}
+
+/// Checked-out read-only result store that returns to its pool on drop.
+pub struct PooledResultStore {
+    pool: Arc<ScanResultStorePool>,
+    store: Option<ScanResultStore>,
+}
+
+impl Deref for PooledResultStore {
+    type Target = ScanResultStore;
+
+    fn deref(&self) -> &Self::Target {
+        self.store.as_ref().expect("pooled result store is present")
+    }
+}
+
+impl Drop for PooledResultStore {
+    fn drop(&mut self) {
+        if let Some(store) = self.store.take() {
+            self.pool.checkin(store);
+        }
+    }
+}
+
+impl ScanResultStorePool {
+    pub fn new(store_path: PathBuf) -> Arc<Self> {
+        let profile = HardwareProfile::detect_host();
+        Self::with_limits(store_path, profile.read_pool_size, profile.read_cache_kib)
+    }
+
+    pub fn with_limits(store_path: PathBuf, max_idle: usize, read_cache_kib: u64) -> Arc<Self> {
+        Arc::new(Self {
+            store_path,
+            max_idle: max_idle.clamp(1, 4),
+            read_cache_kib,
+            state: Mutex::new(ResultStorePoolState {
+                closed: false,
+                metadata: None,
+                idle: Vec::new(),
+            }),
+        })
+    }
+
+    /// Borrow a warm read-only store handle, opening a new SQLite connection
+    /// only when all pooled handles are busy.
+    pub fn checkout(self: &Arc<Self>) -> Result<PooledResultStore, String> {
+        let cached_meta = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.closed {
+                return Err("scan result store pool is closed".to_owned());
+            }
+            if let Some(store) = guard.idle.pop() {
+                return Ok(PooledResultStore {
+                    pool: Arc::clone(self),
+                    store: Some(store),
+                });
+            }
+            guard.metadata.clone()
+        };
+
+        let connection = open_read_only_with_cache(&self.store_path, self.read_cache_kib)?;
+        let metadata = match cached_meta {
+            Some(metadata) => metadata,
+            None => {
+                let loaded = Arc::new(SharedStoreMetadata::load(&connection)?);
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.closed {
+                    return Err("scan result store pool is closed".to_owned());
+                }
+                if let Some(existing) = guard.metadata.clone() {
+                    existing
+                } else {
+                    guard.metadata = Some(Arc::clone(&loaded));
+                    loaded
+                }
+            }
+        };
+        let store = ScanResultStore::from_shared(connection, metadata);
+        Ok(PooledResultStore {
+            pool: Arc::clone(self),
+            store: Some(store),
+        })
+    }
+
+    /// Release all idle SQLite file handles so the store file can be safely
+    /// replaced or removed (critical on Windows where open handles block unlink).
+    pub fn close(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.closed = true;
+        guard.idle.clear();
+        guard.metadata = None;
+    }
+
+    fn checkin(&self, store: ScanResultStore) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !guard.closed && guard.idle.len() < self.max_idle {
+            guard.idle.push(store);
+        }
+    }
+}
+
 /// A read-only view of one scan store. It owns no scan-sized collection.
 pub struct ScanResultStore {
     connection: Connection,
-    classifier: Classifier,
+    classifier: Arc<Classifier>,
     root_path: String,
     cancelled: bool,
     subtree_mask_valid: bool,
@@ -653,56 +848,22 @@ pub struct ScanResultStore {
 impl ScanResultStore {
     pub fn open(path: &Path) -> Result<Self, String> {
         let connection = open_read_only(path)?;
-        let status = meta_text(&connection, "status")?;
-        let complete = meta_bool(&connection, "complete")?;
-        let cancelled = meta_bool(&connection, "cancelled")?;
-        let expected_complete = status == "complete";
-        let expected_cancelled = status == "cancelled";
-        if (!expected_complete && !expected_cancelled) || complete != expected_complete {
-            return Err("scan store is not a queryable terminal result".to_owned());
-        }
-        if cancelled != expected_cancelled {
-            return Err("scan store cancellation metadata is inconsistent".to_owned());
-        }
+        let metadata = Arc::new(SharedStoreMetadata::load(&connection)?);
+        Ok(Self::from_shared(connection, metadata))
+    }
 
-        let root_path = meta_text(&connection, "target")?;
-        let home_path = meta_text(&connection, "home_path")?;
-        validate_metadata_path(&root_path, "target")?;
-        if !home_path.is_empty() {
-            validate_metadata_path(&home_path, "home_path")?;
-        }
-        let platform = meta_text(&connection, "platform")?;
-        if !matches!(platform.as_str(), "darwin" | "linux" | "win32") {
-            return Err(format!("scan store has unsupported platform '{platform}'"));
-        }
-        let now_epoch_secs = meta_i64(&connection, "now_epoch_secs")?;
-        let now_epoch_secs = u64::try_from(now_epoch_secs)
-            .map_err(|_| "scan store has a negative now_epoch_secs".to_owned())?;
-        let stale_secs = meta_u64(&connection, "stale_secs")?;
-        let large_bytes = meta_u64(&connection, "large_bytes")?;
-        let policy_skips = meta_u64(&connection, "policy_skips")?;
-        let gap_count = meta_u64(&connection, "gap_count")?;
-        let gap_overflow = meta_u64(&connection, "gap_overflow")?;
-        let root_unknown_gaps = meta_u64(&connection, "root_unknown_gaps")?;
-        let subtree_mask_valid = meta_bool(&connection, SUBTREE_MASK_VALID_KEY).unwrap_or(false);
-
-        Ok(Self {
+    fn from_shared(connection: Connection, metadata: Arc<SharedStoreMetadata>) -> Self {
+        Self {
             connection,
-            classifier: Classifier::new(
-                home_path,
-                platform,
-                now_epoch_secs,
-                stale_secs,
-                large_bytes,
-            ),
-            root_path,
-            cancelled,
-            subtree_mask_valid,
-            policy_skips,
-            gap_count,
-            gap_overflow,
-            root_unknown_gaps,
-        })
+            classifier: Arc::clone(&metadata.classifier),
+            root_path: metadata.root_path.clone(),
+            cancelled: metadata.cancelled,
+            subtree_mask_valid: metadata.subtree_mask_valid,
+            policy_skips: metadata.policy_skips,
+            gap_count: metadata.gap_count,
+            gap_overflow: metadata.gap_overflow,
+            root_unknown_gaps: metadata.root_unknown_gaps,
+        }
     }
 
     pub fn initial(&self, scan_id: &str) -> Result<ResultReadySnapshot, String> {
@@ -856,18 +1017,67 @@ impl ScanResultStore {
         selection: &ResultSelection,
         paths: &[String],
     ) -> Result<ResultSelectionView, String> {
+        validate_selection_inputs(selection, paths)?;
         if selection_is_empty(selection) {
-            validate_selection_inputs(selection, paths)?;
             return Ok(ResultSelectionView {
                 summary: empty_selection_summary(),
                 statuses: unselected_selection_statuses(paths),
             });
         }
-        let predicate = selection_predicate(selection);
         let index_hint = selection_index_hint(&self.connection, selection)?;
-        with_selection_expression(&self.connection, selection, paths, |connection| {
-            let summary = selection_summary(connection, predicate.as_deref(), index_hint)?;
-            let statuses = selection_statuses(connection, paths, predicate.as_deref(), index_hint)?;
+        self.with_selection_status_sets(selection, || {
+            let summary = self.selection_summary_scoped(selection, index_hint)?;
+            let filters = selection.matching_filters.as_slice();
+            let mut statuses = Vec::with_capacity(paths.len());
+            for path in paths {
+                let Some(record) = self.entry(path)? else {
+                    statuses.push(ResultSelectionStatus {
+                        path: path.clone(),
+                        state: "unselected".to_owned(),
+                        included_by_path: None,
+                        included_by_name: None,
+                    });
+                    continue;
+                };
+                if !record.visible {
+                    statuses.push(ResultSelectionStatus {
+                        path: path.clone(),
+                        state: "unselected".to_owned(),
+                        included_by_path: None,
+                        included_by_name: None,
+                    });
+                    continue;
+                }
+                let root = if summary.folder_count == 0 {
+                    None
+                } else {
+                    self.selection_root_scoped(path, filters)?
+                };
+                if let Some(included_by_path) = root {
+                    validate_metadata_path(&included_by_path, "included selection parent")?;
+                    let included_by_name = path_name(&included_by_path);
+                    statuses.push(ResultSelectionStatus {
+                        path: path.clone(),
+                        state: "included".to_owned(),
+                        included_by_path: Some(included_by_path),
+                        included_by_name: Some(included_by_name),
+                    });
+                } else if self.selection_selected_scoped(path, filters)? {
+                    statuses.push(ResultSelectionStatus {
+                        path: path.clone(),
+                        state: "selected".to_owned(),
+                        included_by_path: None,
+                        included_by_name: None,
+                    });
+                } else {
+                    statuses.push(ResultSelectionStatus {
+                        path: path.clone(),
+                        state: "unselected".to_owned(),
+                        included_by_path: None,
+                        included_by_name: None,
+                    });
+                }
+            }
             Ok(ResultSelectionView { summary, statuses })
         })
     }
@@ -896,31 +1106,54 @@ impl ScanResultStore {
                 has_review_items: false,
             });
         }
-        let predicate = selection_predicate(selection);
         let index_hint = selection_index_hint(&self.connection, selection)?;
-        with_selection_expression(&self.connection, selection, &[], |connection| {
-            let summary = selection_summary(connection, predicate.as_deref(), index_hint)?;
+        self.with_selection_status_sets(selection, || {
+            let summary = self.selection_summary_scoped(selection, index_hint)?;
             let total = summary.selected_count;
             let estimated_bytes = summary.estimated_cleanup_bytes;
-            let has_review_items =
-                selection_has_review_items(connection, predicate.as_deref(), index_hint)?;
+            if total == 0 {
+                return Ok(CleanupReviewBatch {
+                    items: Vec::new(),
+                    offset: 0,
+                    next_offset: None,
+                    total: 0,
+                    requested_paths,
+                    estimated_bytes: 0,
+                    has_review_items: false,
+                });
+            }
             let offset = requested_offset.min(total);
-            let offset_sql = sql_i64(offset, "cleanup review offset")?;
-            let sql = format!(
-                "{}\n             SELECT {ENTRY_COLUMNS} FROM normalized\n             ORDER BY cleanup_bytes DESC, path ASC LIMIT {} OFFSET ?1",
-                selection_normalized_cte(predicate.as_deref(), index_hint),
-                CLEANUP_REVIEW_BATCH_SIZE
-            );
-            let mut statement = connection
-                .prepare(&sql)
-                .map_err(|error| error.to_string())?;
-            let rows = statement
-                .query_map(params![offset_sql], raw_entry_from_row)
-                .map_err(|error| error.to_string())?;
-            let mut items = Vec::new();
-            for row in rows {
-                let record =
-                    decode_entry(row.map_err(|error| error.to_string())?, &self.root_path)?;
+            let (has_review_items, records) = if summary.folder_count == 0 {
+                // No directory is selected, so no selected item can be an
+                // ancestor of another: skip ancestor normalization completely.
+                let has_review =
+                    self.selection_candidates_have_review_items(selection, index_hint)?;
+                let page_records = self.selection_candidates_page(
+                    selection,
+                    index_hint,
+                    CLEANUP_REVIEW_BATCH_SIZE,
+                    offset,
+                )?;
+                (has_review, page_records)
+            } else {
+                self.with_materialized_review_roots(selection, index_hint, || {
+                    let has_review: i64 = self
+                        .connection
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM temp.review_normalized_roots WHERE verdict = 0 LIMIT 1)",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .map_err(|error| error.to_string())?;
+                    let page_records = self.read_materialized_review_page(
+                        CLEANUP_REVIEW_BATCH_SIZE,
+                        offset,
+                    )?;
+                    Ok((has_review != 0, page_records))
+                })?
+            };
+            let mut items = Vec::with_capacity(records.len());
+            for record in records {
                 items.push(self.to_cleanup_review_item(&record)?);
             }
             let item_count = u64::try_from(items.len())
@@ -938,6 +1171,478 @@ impl ScanResultStore {
                 has_review_items,
             })
         })
+    }
+
+    /// Normalize and sort a cleanup selection once, then stream bounded chunks
+    /// via keyset pagination so multi-batch execution stays O(N) instead of
+    /// re-normalizing and re-sorting every 100 items.
+    pub fn for_each_selection_review_batch(
+        &self,
+        selection: &ResultSelection,
+        mut on_batch: impl FnMut(CleanupReviewBatch) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        let requested_paths = u64::try_from(selection.included_paths.len())
+            .map_err(|_| "requested path count exceeds u64".to_owned())?;
+        if selection_is_empty(selection) {
+            validate_selection_inputs(selection, &[])?;
+            let _ = on_batch(CleanupReviewBatch {
+                items: Vec::new(),
+                offset: 0,
+                next_offset: None,
+                total: 0,
+                requested_paths,
+                estimated_bytes: 0,
+                has_review_items: false,
+            })?;
+            return Ok(());
+        }
+        let index_hint = selection_index_hint(&self.connection, selection)?;
+        self.with_selection_status_sets(selection, || {
+            let summary = self.selection_summary_scoped(selection, index_hint)?;
+            let total = summary.selected_count;
+            let estimated_bytes = summary.estimated_cleanup_bytes;
+            if total == 0 {
+                let _ = on_batch(CleanupReviewBatch {
+                    items: Vec::new(),
+                    offset: 0,
+                    next_offset: None,
+                    total: 0,
+                    requested_paths,
+                    estimated_bytes: 0,
+                    has_review_items: false,
+                })?;
+                return Ok(());
+            }
+            self.with_ordered_review_roots(selection, index_hint, summary.folder_count == 0, || {
+                let has_review_items = self
+                    .connection
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM temp.review_ordered WHERE verdict = 0 LIMIT 1)",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .map(|value| value != 0)
+                    .map_err(|error| error.to_string())?;
+                let mut offset = 0_u64;
+                loop {
+                    let start_seq = sql_i64(offset, "ordered review offset")?;
+                    let end_seq = sql_i64(
+                        offset.saturating_add(CLEANUP_REVIEW_BATCH_SIZE),
+                        "ordered review batch end",
+                    )?;
+                    let sql = format!(
+                        "SELECT {SELECTED_ENTRY_COLUMNS}
+                           FROM temp.review_ordered ordered
+                           JOIN entries ON entries.id = ordered.entry_id
+                          WHERE ordered.seq > ?1 AND ordered.seq <= ?2
+                          ORDER BY ordered.seq ASC"
+                    );
+                    let mut statement = self
+                        .connection
+                        .prepare_cached(&sql)
+                        .map_err(|error| error.to_string())?;
+                    let rows = statement
+                        .query_map(params![start_seq, end_seq], raw_entry_from_row)
+                        .map_err(|error| error.to_string())?;
+                    let mut items = Vec::new();
+                    for row in rows {
+                        let record = decode_entry(
+                            row.map_err(|error| error.to_string())?,
+                            &self.root_path,
+                        )?;
+                        items.push(self.to_cleanup_review_item(&record)?);
+                    }
+                    let item_count = u64::try_from(items.len())
+                        .map_err(|_| "cleanup review item count exceeds u64".to_owned())?;
+                    let next = offset
+                        .checked_add(item_count)
+                        .ok_or_else(|| "cleanup review offset overflow".to_owned())?;
+                    let next_offset = (next < total).then_some(next);
+                    let should_continue = on_batch(CleanupReviewBatch {
+                        items,
+                        offset,
+                        next_offset,
+                        total,
+                        requested_paths,
+                        estimated_bytes,
+                        has_review_items,
+                    })?;
+                    if !should_continue || next_offset.is_none() {
+                        break;
+                    }
+                    offset = next;
+                }
+                Ok(())
+            })
+        })
+    }
+
+    fn review_candidate_source_sql(
+        &self,
+        selection: &ResultSelection,
+        index_hint: Option<&str>,
+    ) -> String {
+        let filters = selection.matching_filters.as_slice();
+        let has_includes = !selection.included_paths.is_empty();
+        let predicate = selection_conditions_sql(filters, "entries");
+        let hint = index_hint
+            .or(match filters {
+                [ResultFilter::Safe | ResultFilter::Review] => Some("entries_visible_verdict"),
+                [ResultFilter::Large] => Some("entries_visible_large"),
+                [ResultFilter::Stale] => Some("entries_visible_stale"),
+                _ => None,
+            })
+            .map(|name| format!(" INDEXED BY {name}"))
+            .unwrap_or_default();
+
+        match (predicate, has_includes) {
+            (Some(predicate), false) => format!(
+                "SELECT entries.id AS entry_id, entries.cleanup_bytes, entries.path, entries.verdict,
+                        entries.kind, entries.dir_id, entries.parent_id
+                   FROM entries{hint}
+                  WHERE entries.visible = 1
+                    AND entries.deletion_authorized = 1
+                    AND ({predicate})
+                    AND NOT EXISTS (
+                        SELECT 1 FROM temp.result_tree_excluded excluded
+                         WHERE excluded.path = entries.path
+                    )"
+            ),
+            (Some(predicate), true) => format!(
+                "SELECT entries.id AS entry_id, entries.cleanup_bytes, entries.path, entries.verdict,
+                        entries.kind, entries.dir_id, entries.parent_id
+                   FROM temp.result_tree_included included
+                  CROSS JOIN entries ON entries.path = included.path
+                  WHERE entries.visible = 1
+                    AND entries.deletion_authorized = 1
+                 UNION
+                 SELECT entries.id AS entry_id, entries.cleanup_bytes, entries.path, entries.verdict,
+                        entries.kind, entries.dir_id, entries.parent_id
+                   FROM entries{hint}
+                  WHERE entries.visible = 1
+                    AND entries.deletion_authorized = 1
+                    AND ({predicate})
+                    AND NOT EXISTS (
+                        SELECT 1 FROM temp.result_tree_excluded excluded
+                         WHERE excluded.path = entries.path
+                    )"
+            ),
+            (None, _) => "SELECT entries.id AS entry_id, entries.cleanup_bytes, entries.path, entries.verdict,
+                        entries.kind, entries.dir_id, entries.parent_id
+                   FROM temp.result_tree_included included
+                  CROSS JOIN entries ON entries.path = included.path
+                  WHERE entries.visible = 1
+                    AND entries.deletion_authorized = 1"
+                .to_owned(),
+        }
+    }
+
+    fn selection_candidates_have_review_items(
+        &self,
+        selection: &ResultSelection,
+        index_hint: Option<&str>,
+    ) -> Result<bool, String> {
+        if selection.matching_filters.as_slice() == [ResultFilter::Safe]
+            && selection.included_paths.is_empty()
+        {
+            return Ok(false);
+        }
+        let source = self.review_candidate_source_sql(selection, index_hint);
+        let sql = format!("SELECT EXISTS(SELECT 1 FROM ({source}) c WHERE c.verdict = 0 LIMIT 1)");
+        self.connection
+            .query_row(&sql, [], |row| row.get::<_, i64>(0))
+            .map(|value| value != 0)
+            .map_err(|error| error.to_string())
+    }
+
+    fn selection_candidates_page(
+        &self,
+        selection: &ResultSelection,
+        index_hint: Option<&str>,
+        limit: u64,
+        offset: u64,
+    ) -> Result<Vec<EntryRecord>, String> {
+        let source = self.review_candidate_source_sql(selection, index_hint);
+        let sql = format!(
+            "SELECT {SELECTED_ENTRY_COLUMNS}
+               FROM (
+                   SELECT entry_id, cleanup_bytes, path
+                     FROM ({source})
+                    ORDER BY cleanup_bytes DESC, path ASC
+                    LIMIT ?1 OFFSET ?2
+               ) page
+               JOIN entries ON entries.id = page.entry_id
+              ORDER BY page.cleanup_bytes DESC, page.path ASC"
+        );
+        let mut statement = self
+            .connection
+            .prepare(&sql)
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map(
+                params![
+                    sql_i64(limit, "cleanup review limit")?,
+                    sql_i64(offset, "cleanup review offset")?
+                ],
+                raw_entry_from_row,
+            )
+            .map_err(|error| error.to_string())?;
+        let mut records = Vec::new();
+        for row in rows {
+            records.push(decode_entry(
+                row.map_err(|error| error.to_string())?,
+                &self.root_path,
+            )?);
+        }
+        Ok(records)
+    }
+
+    fn populate_materialized_review_roots(
+        &self,
+        selection: &ResultSelection,
+        index_hint: Option<&str>,
+    ) -> Result<(), String> {
+        let filters = selection.matching_filters.as_slice();
+        if !filters.is_empty()
+            && filters
+                .iter()
+                .all(|filter| matches!(filter, ResultFilter::All | ResultFilter::Review))
+        {
+            // Dense selection: top-down walk stops at every selected root.
+            let has_includes = !selection.included_paths.is_empty();
+            let selected_expr = |alias: &str| -> String {
+                let included = format!(
+                    "EXISTS (SELECT 1 FROM temp.result_tree_included included
+                              WHERE included.path = {alias}.path)"
+                );
+                match selection_conditions_sql(filters, alias) {
+                    Some(predicate) if has_includes => format!(
+                        "({alias}.visible = 1
+                          AND {alias}.deletion_authorized = 1
+                          AND ({included} OR (({predicate}) AND NOT EXISTS (
+                              SELECT 1 FROM temp.result_tree_excluded excluded
+                               WHERE excluded.path = {alias}.path
+                          ))))"
+                    ),
+                    Some(predicate) => format!(
+                        "({alias}.visible = 1
+                          AND {alias}.deletion_authorized = 1
+                          AND ({predicate})
+                          AND NOT EXISTS (
+                              SELECT 1 FROM temp.result_tree_excluded excluded
+                               WHERE excluded.path = {alias}.path
+                          ))"
+                    ),
+                    None => included,
+                }
+            };
+            let sql = format!(
+                "WITH RECURSIVE walk(entry_id, dir_id, cleanup_bytes, path, verdict, selected) AS (
+                     SELECT entries.id, entries.dir_id, entries.cleanup_bytes, entries.path,
+                            entries.verdict, {}
+                       FROM entries
+                      WHERE entries.parent_id IS NULL
+                     UNION ALL
+                     SELECT e.id, e.dir_id, e.cleanup_bytes, e.path, e.verdict, {}
+                       FROM walk w
+                      CROSS JOIN entries e ON e.parent_id = w.dir_id
+                      WHERE w.selected = 0 AND w.dir_id IS NOT NULL
+                 )
+                 INSERT INTO temp.review_normalized_roots(entry_id, cleanup_bytes, path, verdict)
+                 SELECT entry_id, cleanup_bytes, path, verdict
+                   FROM walk
+                  WHERE selected = 1",
+                selected_expr("entries"),
+                selected_expr("e")
+            );
+            self.connection
+                .execute(&sql, [])
+                .map_err(|error| error.to_string())?;
+            return Ok(());
+        }
+
+        // Sparse or mixed folder selection: materialize only selected directory
+        // IDs, then filter candidates by walking integer parent_id links.
+        let source = self.review_candidate_source_sql(selection, index_hint);
+        self.connection
+            .execute_batch(
+                "DROP TABLE IF EXISTS temp.review_selected_dirs;
+                 CREATE TEMP TABLE review_selected_dirs (
+                   dir_id INTEGER PRIMARY KEY
+                 ) WITHOUT ROWID;",
+            )
+            .map_err(|error| error.to_string())?;
+        let populate_res = (|| {
+            let dir_sql = format!(
+                "INSERT OR IGNORE INTO temp.review_selected_dirs(dir_id)
+                 SELECT c.dir_id FROM ({source}) c
+                  WHERE c.kind = 0 AND c.dir_id IS NOT NULL"
+            );
+            self.connection
+                .execute(&dir_sql, [])
+                .map_err(|error| error.to_string())?;
+            let roots_sql = format!(
+                "INSERT OR IGNORE INTO temp.review_normalized_roots(entry_id, cleanup_bytes, path, verdict)
+                 SELECT c.entry_id, c.cleanup_bytes, c.path, c.verdict
+                   FROM ({source}) c
+                  WHERE NOT EXISTS (
+                      WITH RECURSIVE anc(pid) AS (
+                          SELECT c.parent_id
+                          UNION ALL
+                          SELECT p.parent_id
+                            FROM anc
+                            JOIN entries p ON p.dir_id = anc.pid
+                           WHERE anc.pid IS NOT NULL
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM temp.review_selected_dirs sd
+                                  WHERE sd.dir_id = anc.pid
+                             )
+                      )
+                      SELECT 1
+                        FROM anc
+                        JOIN temp.review_selected_dirs sd ON sd.dir_id = anc.pid
+                       LIMIT 1
+                  )"
+            );
+            self.connection
+                .execute(&roots_sql, [])
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        })();
+        let drop_res = self
+            .connection
+            .execute_batch("DROP TABLE IF EXISTS temp.review_selected_dirs;")
+            .map_err(|error| error.to_string());
+        match (populate_res, drop_res) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Ok(()), Err(error)) => Err(error),
+            (Err(error), _) => Err(error),
+        }
+    }
+
+    fn with_materialized_review_roots<T>(
+        &self,
+        selection: &ResultSelection,
+        index_hint: Option<&str>,
+        action: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.connection
+            .execute_batch(
+                "DROP TABLE IF EXISTS temp.review_normalized_roots;
+                 CREATE TEMP TABLE review_normalized_roots (
+                   entry_id INTEGER PRIMARY KEY,
+                   cleanup_bytes INTEGER NOT NULL,
+                   path TEXT NOT NULL,
+                   verdict INTEGER NOT NULL
+                 ) WITHOUT ROWID;",
+            )
+            .map_err(|error| error.to_string())?;
+        let result = self
+            .populate_materialized_review_roots(selection, index_hint)
+            .and_then(|()| action());
+        let cleanup = self
+            .connection
+            .execute_batch("DROP TABLE IF EXISTS temp.review_normalized_roots;")
+            .map_err(|error| error.to_string());
+        match (result, cleanup) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Ok(_), Err(error)) => Err(error),
+            (Err(error), _) => Err(error),
+        }
+    }
+
+    fn read_materialized_review_page(
+        &self,
+        limit: u64,
+        offset: u64,
+    ) -> Result<Vec<EntryRecord>, String> {
+        let sql = format!(
+            "SELECT {SELECTED_ENTRY_COLUMNS}
+               FROM (
+                   SELECT entry_id, cleanup_bytes, path
+                     FROM temp.review_normalized_roots
+                    ORDER BY cleanup_bytes DESC, path ASC
+                    LIMIT ?1 OFFSET ?2
+               ) page
+               JOIN entries ON entries.id = page.entry_id
+              ORDER BY page.cleanup_bytes DESC, page.path ASC"
+        );
+        let mut statement = self
+            .connection
+            .prepare(&sql)
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map(
+                params![
+                    sql_i64(limit, "cleanup review limit")?,
+                    sql_i64(offset, "cleanup review offset")?
+                ],
+                raw_entry_from_row,
+            )
+            .map_err(|error| error.to_string())?;
+        let mut records = Vec::new();
+        for row in rows {
+            records.push(decode_entry(
+                row.map_err(|error| error.to_string())?,
+                &self.root_path,
+            )?);
+        }
+        Ok(records)
+    }
+
+    fn with_ordered_review_roots<T>(
+        &self,
+        selection: &ResultSelection,
+        index_hint: Option<&str>,
+        no_folders_selected: bool,
+        action: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.connection
+            .execute_batch(
+                "DROP TABLE IF EXISTS temp.review_ordered;
+                 CREATE TEMP TABLE review_ordered (
+                   seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                   entry_id INTEGER NOT NULL,
+                   verdict INTEGER NOT NULL
+                 );",
+            )
+            .map_err(|error| error.to_string())?;
+        let populate = if no_folders_selected {
+            let source = self.review_candidate_source_sql(selection, index_hint);
+            let sql = format!(
+                "INSERT INTO temp.review_ordered(entry_id, verdict)
+                 SELECT entry_id, verdict
+                   FROM ({source})
+                  ORDER BY cleanup_bytes DESC, path ASC"
+            );
+            self.connection
+                .execute(&sql, [])
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        } else {
+            self.with_materialized_review_roots(selection, index_hint, || {
+                self.connection
+                    .execute(
+                        "INSERT INTO temp.review_ordered(entry_id, verdict)
+                         SELECT entry_id, verdict
+                           FROM temp.review_normalized_roots
+                          ORDER BY cleanup_bytes DESC, path ASC",
+                        [],
+                    )
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            })
+        };
+        let result = populate.and_then(|()| action());
+        let cleanup = self
+            .connection
+            .execute_batch("DROP TABLE IF EXISTS temp.review_ordered;")
+            .map_err(|error| error.to_string());
+        match (result, cleanup) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Ok(_), Err(error)) => Err(error),
+            (Err(error), _) => Err(error),
+        }
     }
 
     pub fn treemap(
@@ -3733,6 +4438,7 @@ fn selection_normalized_cte(predicate: Option<&str>, index_hint: Option<&str>) -
     )
 }
 
+#[cfg(test)]
 fn selection_summary(
     connection: &Connection,
     predicate: Option<&str>,
@@ -3755,129 +4461,6 @@ fn selection_summary(
         )?,
         folder_count: nonnegative_i64(folder_count, "selection folder count")?,
     })
-}
-
-fn selection_has_review_items(
-    connection: &Connection,
-    predicate: Option<&str>,
-    index_hint: Option<&str>,
-) -> Result<bool, String> {
-    let sql = format!(
-        "{}\n         SELECT EXISTS(
-             SELECT 1 FROM normalized WHERE verdict = 0
-         )",
-        selection_normalized_cte(predicate, index_hint)
-    );
-    connection
-        .query_row(&sql, [], |row| row.get::<_, i64>(0))
-        .map(|value| value != 0)
-        .map_err(|error| error.to_string())
-}
-
-fn selection_statuses(
-    connection: &Connection,
-    paths: &[String],
-    predicate: Option<&str>,
-    index_hint: Option<&str>,
-) -> Result<Vec<ResultSelectionStatus>, String> {
-    let sql = format!(
-        "{},
-     requested(path) AS (
-         SELECT path FROM temp.selection_requested
-     ),
-     requested_ancestors(requested_path, ancestor_path) AS (
-         SELECT requested.path, requested.path
-           FROM requested
-           JOIN entries ON entries.path = requested.path
-          WHERE entries.visible = 1
-         UNION
-         SELECT requested_ancestors.requested_path, entries.parent_path
-           FROM requested_ancestors
-           JOIN entries ON entries.path = requested_ancestors.ancestor_path
-          WHERE entries.parent_path IS NOT NULL
-     )
-     SELECT requested.path,
-            CASE
-                WHEN EXISTS (
-                    SELECT 1 FROM normalized
-                     WHERE normalized.path = requested.path
-                ) THEN 'selected'
-                WHEN EXISTS (
-                    SELECT 1
-                      FROM requested_ancestors
-                      JOIN normalized
-                        ON normalized.path = requested_ancestors.ancestor_path
-                     WHERE requested_ancestors.requested_path = requested.path
-                ) THEN 'included'
-                ELSE 'unselected'
-            END AS state,
-            CASE
-                WHEN EXISTS (
-                    SELECT 1 FROM normalized
-                     WHERE normalized.path = requested.path
-                ) THEN NULL
-                ELSE (
-                    SELECT normalized.path
-                      FROM requested_ancestors
-                      JOIN normalized
-                        ON normalized.path = requested_ancestors.ancestor_path
-                     WHERE requested_ancestors.requested_path = requested.path
-                     LIMIT 1
-                )
-            END AS included_by_path
-       FROM requested",
-        selection_normalized_cte(predicate, index_hint)
-    );
-    let mut statement = connection
-        .prepare(&sql)
-        .map_err(|error| error.to_string())?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-            ))
-        })
-        .map_err(|error| error.to_string())?;
-    let mut status_by_path = HashMap::with_capacity(paths.len());
-    for row in rows {
-        let (path, state, included_by_path) = row.map_err(|error| error.to_string())?;
-        let (included_by_path, included_by_name) = match state.as_str() {
-            "selected" | "unselected" => (None, None),
-            "included" => {
-                let included_by_path = included_by_path
-                    .ok_or_else(|| "included selection status has no parent".to_owned())?;
-                validate_metadata_path(&included_by_path, "included selection parent")?;
-                let included_by_name = path_name(&included_by_path);
-                (Some(included_by_path), Some(included_by_name))
-            }
-            _ => return Err(format!("scan store has invalid selection state '{state}'")),
-        };
-        status_by_path.insert(
-            path.clone(),
-            ResultSelectionStatus {
-                path,
-                state,
-                included_by_path,
-                included_by_name,
-            },
-        );
-    }
-    Ok(paths
-        .iter()
-        .map(|path| {
-            status_by_path
-                .get(path)
-                .cloned()
-                .unwrap_or_else(|| ResultSelectionStatus {
-                    path: path.clone(),
-                    state: "unselected".to_owned(),
-                    included_by_path: None,
-                    included_by_name: None,
-                })
-        })
-        .collect())
 }
 
 /// A selection with no filters and no included paths selects nothing. The

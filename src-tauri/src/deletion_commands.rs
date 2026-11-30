@@ -467,47 +467,33 @@ pub async fn execute_selection_cleanup(
             warning: None,
         };
         // `has_review_items` evaluates the entire normalized selection in SQL,
-        // so chunk 0 alone determines whether permanent mode is blocked.
-        let mut first_review = Some(store.review_selection_chunk(&request.selection, 0)?);
-        if request.mode == DeletionMode::Permanent
-            && first_review
-                .as_ref()
-                .is_some_and(|review| review.has_review_items)
-        {
-            return Err(
-                "permanent deletion is not allowed for Review-first selection items".to_owned(),
-            );
-        }
-        let mut offset = 0_u64;
-        loop {
-            let review = match first_review.take() {
-                Some(review) => review,
-                None => match store.review_selection_chunk(
-                    &request.selection,
-                    i64::try_from(offset)
-                        .map_err(|_| "cleanup selection offset exceeds i64".to_owned())?,
-                ) {
-                    Ok(review) => review,
-                    Err(error) if report.processed > 0 => {
-                        mark_selection_incomplete(&mut report, error);
-                        break;
-                    }
-                    Err(error) => return Err(error),
-                },
-            };
+        // Materialize and sort the normalized cleanup selection once, then
+        // stream 100-item chunks in O(1) per chunk instead of re-normalizing
+        // and re-sorting every batch.
+        let mut first_batch = true;
+        let stream_result = store.for_each_selection_review_batch(&request.selection, |review| {
+            if first_batch {
+                first_batch = false;
+                if request.mode == DeletionMode::Permanent && review.has_review_items {
+                    return Err(
+                        "permanent deletion is not allowed for Review-first selection items"
+                            .to_owned(),
+                    );
+                }
+            }
             if review.items.is_empty() {
                 if review.next_offset.is_some() {
                     let error = "cleanup selection returned an empty non-terminal batch".to_owned();
                     if report.processed > 0 {
                         mark_selection_incomplete(&mut report, error);
-                        break;
+                        return Ok(false);
                     }
                     return Err(error);
                 }
                 if report.requested == 0 {
                     return Err("no authorized cleanup items remain in this selection".to_owned());
                 }
-                break;
+                return Ok(false);
             }
             let review_total = match usize::try_from(review.total) {
                 Ok(total) => total,
@@ -516,7 +502,7 @@ pub async fn execute_selection_cleanup(
                         &mut report,
                         format!("cleanup selection total exceeds usize: {error}"),
                     );
-                    break;
+                    return Ok(false);
                 }
                 Err(error) => {
                     return Err(format!("cleanup selection total exceeds usize: {error}"))
@@ -527,14 +513,14 @@ pub async fn execute_selection_cleanup(
             } else if report.requested != review_total {
                 let error = "cleanup selection total changed during execution".to_owned();
                 mark_selection_incomplete(&mut report, error);
-                break;
+                return Ok(false);
             }
-            let next_offset = review.next_offset;
+            let has_more = review.next_offset.is_some();
             let items = match selection_batch_items(review) {
                 Ok(items) => items,
                 Err(error) if report.processed > 0 => {
                     mark_selection_incomplete(&mut report, error);
-                    break;
+                    return Ok(false);
                 }
                 Err(error) => return Err(error),
             };
@@ -552,19 +538,16 @@ pub async fn execute_selection_cleanup(
                 &group_id,
             );
             if !merge_selection_batch_or_stop(&mut report, batch)? {
-                break;
+                return Ok(false);
             }
-            let Some(next_offset) = next_offset else {
-                break;
-            };
-            if next_offset <= offset {
-                mark_selection_incomplete(
-                    &mut report,
-                    "cleanup selection did not advance its offset".to_owned(),
-                );
-                break;
+            Ok(has_more)
+        });
+        if let Err(error) = stream_result {
+            if report.processed > 0 {
+                mark_selection_incomplete(&mut report, error);
+            } else {
+                return Err(error);
             }
-            offset = next_offset;
         }
         if report.processed > 0 {
             registry.invalidate_authority();

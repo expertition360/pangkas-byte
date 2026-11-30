@@ -8,6 +8,7 @@
 use pangkas_byte_lib::scan::authority::ScanAuthorization;
 use pangkas_byte_lib::scan::results::{
     ResultFilter, ResultSelection, ResultTreeChildSort, ResultTreeChildrenQuery, ScanResultStore,
+    ScanResultStorePool,
 };
 use pangkas_byte_lib::scan::store::StoreQuota;
 use pangkas_byte_lib::scan::{run_scan_to_store, ScanOptions};
@@ -219,6 +220,36 @@ fn main() {
             initial.summary.stale
         ),
     );
+
+    // Pooled checkout (matches new command layer)
+    let pool = ScanResultStorePool::new(store_path.clone());
+    let (samples, _) = time_query(query_runs, || {
+        let store = pool.checkout()?;
+        store.initial("bench-scan")
+    });
+    format_us_samples("pooled+initial", &samples, "");
+
+    for (label, filter) in [
+        ("tree_children_all", ResultFilter::All),
+        ("tree_children_safe", ResultFilter::Safe),
+        ("tree_children_large", ResultFilter::Large),
+        ("tree_children_stale", ResultFilter::Stale),
+    ] {
+        let (samples, page) = time_query(query_runs, || {
+            let store = pool.checkout()?;
+            store.tree_children(&ResultTreeChildrenQuery {
+                parent_path: root_path.clone(),
+                filter,
+                page_index: 0,
+                sort: ResultTreeChildSort::BytesDescNameAsc,
+            })
+        });
+        format_us_samples(
+            &format!("pooled_{label}"),
+            &samples,
+            &format!("rows={} total={}", page.rows.len(), page.total),
+        );
+    }
 
     // Warm-store reused handle
     let reused_store = ScanResultStore::open(&store_path).expect("reused store");

@@ -8,10 +8,58 @@ import type {
 
 /** Largest visible folders warmed when a fresh tree window becomes ready. */
 export const EXPLORER_PREWARM_FOLDER_LIMIT = 4
+/** Reduced folder prewarm limit on low-core or low-memory hosts. */
+export const EXPLORER_PREWARM_LOW_END_FOLDER_LIMIT = 1
 /** Trailing debounce before a hovered or keyboard-focused folder is warmed. */
 export const EXPLORER_PREWARM_HOVER_DELAY_MS = 140
+/** Longer hover debounce on constrained hosts to avoid speculative churn. */
+export const EXPLORER_PREWARM_LOW_END_HOVER_DELAY_MS = 280
 /** Bound on remembered warm decisions so rapid navigation cannot grow memory. */
 export const EXPLORER_PREWARM_KEY_LIMIT = 32
+
+export interface ExplorerPrewarmBudget {
+  folderLimit: number
+  warmNeighborPages: boolean
+  hoverDelayMs: number
+}
+
+/**
+ * Scale speculative Explorer prewarming to device capabilities so low-end
+ * machines avoid saturating slow disks or 2–4 core CPUs with background IPC.
+ */
+export function explorerPrewarmBudget(
+  hardwareConcurrency?: number,
+  deviceMemoryGiB?: number,
+): ExplorerPrewarmBudget {
+  const lowCore =
+    typeof hardwareConcurrency === 'number' &&
+    hardwareConcurrency > 0 &&
+    hardwareConcurrency <= 4
+  const lowMemory =
+    typeof deviceMemoryGiB === 'number' &&
+    deviceMemoryGiB > 0 &&
+    deviceMemoryGiB <= 4
+  if (lowCore || lowMemory) {
+    return {
+      folderLimit: EXPLORER_PREWARM_LOW_END_FOLDER_LIMIT,
+      warmNeighborPages: false,
+      hoverDelayMs: EXPLORER_PREWARM_LOW_END_HOVER_DELAY_MS,
+    }
+  }
+  return {
+    folderLimit: EXPLORER_PREWARM_FOLDER_LIMIT,
+    warmNeighborPages: true,
+    hoverDelayMs: EXPLORER_PREWARM_HOVER_DELAY_MS,
+  }
+}
+
+export function detectExplorerPrewarmBudget(): ExplorerPrewarmBudget {
+  if (typeof navigator === 'undefined') {
+    return explorerPrewarmBudget()
+  }
+  const nav = navigator as Navigator & { deviceMemory?: number }
+  return explorerPrewarmBudget(nav.hardwareConcurrency, nav.deviceMemory)
+}
 
 /** Stable key for one speculative layout, selection, and page combination. */
 export function explorerPrewarmKey(
@@ -68,15 +116,18 @@ export function explorerInitialPrewarmPlan(
   window: ResultTreeWindow,
   selection: ResultSelection,
   folderLimit = EXPLORER_PREWARM_FOLDER_LIMIT,
+  warmNeighborPages = true,
 ): ExplorerPrewarmPlan {
   const windowQueries: ResultTreeQuery[] = []
-  for (const pageIndex of [window.pageIndex - 1, window.pageIndex + 1]) {
-    if (
-      pageIndex >= 0 &&
-      pageIndex < window.pageCount &&
-      pageIndex !== window.pageIndex
-    ) {
-      windowQueries.push(explorerWindowQuery(window, selection, pageIndex))
+  if (warmNeighborPages) {
+    for (const pageIndex of [window.pageIndex - 1, window.pageIndex + 1]) {
+      if (
+        pageIndex >= 0 &&
+        pageIndex < window.pageCount &&
+        pageIndex !== window.pageIndex
+      ) {
+        windowQueries.push(explorerWindowQuery(window, selection, pageIndex))
+      }
     }
   }
 

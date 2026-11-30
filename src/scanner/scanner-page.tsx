@@ -47,8 +47,8 @@ import { RESULTS_PAGE_SIZE } from '../domain/results-window'
 import { getSettings, saveSettings } from '../domain/settings-adapter'
 import { cleanupFailureReceipt, type CleanupReceipt } from './cleanup-receipt'
 import {
-  EXPLORER_PREWARM_HOVER_DELAY_MS,
   EXPLORER_PREWARM_KEY_LIMIT,
+  detectExplorerPrewarmBudget,
   explorerChildrenPrewarmKey,
   explorerExpansionPrewarmQuery,
   explorerInitialPrewarmPlan,
@@ -1341,7 +1341,13 @@ export function ScannerPage() {
     }
     prewarmedKeysRef.current.add(windowKey)
 
-    const plan = explorerInitialPrewarmPlan(treeWindow, selection)
+    const prewarmBudget = detectExplorerPrewarmBudget()
+    const plan = explorerInitialPrewarmPlan(
+      treeWindow,
+      selection,
+      prewarmBudget.folderLimit,
+      prewarmBudget.warmNeighborPages,
+    )
     const childrenKey = explorerChildrenPrewarmKey(
       treeWindow.filter,
       treeWindow.expandedPaths,
@@ -1406,7 +1412,7 @@ export function ScannerPage() {
       }
       prewarmedChildrenKeysRef.current.add(childrenKey)
       activeCache.prefetchTreeWindow(query)
-    }, EXPLORER_PREWARM_HOVER_DELAY_MS)
+    }, detectExplorerPrewarmBudget().hoverDelayMs)
   }, [])
 
   useEffect(() => {
