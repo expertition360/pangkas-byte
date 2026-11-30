@@ -317,9 +317,10 @@ mod directory_reader {
         FILE_ATTRIBUTE_DIRECTORY_FLAG, FILE_ATTRIBUTE_REPARSE_POINT_FLAG,
     };
     use super::*;
+    use crate::scan::authority::encode_windows_wide_path;
     use std::cell::RefCell;
     use std::ffi::OsString;
-    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+    use std::os::windows::ffi::OsStringExt as _;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FileIdExtdDirectoryInfo, FileIdInfo, GetFileInformationByHandleEx,
@@ -529,11 +530,7 @@ mod directory_reader {
 
     impl BulkReader {
         fn open(path: &Path) -> io::Result<Self> {
-            let wide: Vec<u16> = path
-                .as_os_str()
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
+            let wide = encode_windows_wide_path(path);
             let raw = unsafe {
                 CreateFileW(
                     wide.as_ptr(),
@@ -624,25 +621,24 @@ mod directory_reader {
     ) -> io::Result<()> {
         parse_windows_bulk_records(bytes, |entry| {
             let path = parent.join(OsString::from_wide(&entry.wide_name));
-            if entry.is_reparse_point() {
-                // Fall back to symlink_metadata for reparse points so
-                // junctions, symlinks, and cloud tags match authority.rs.
+            if entry.is_reparse_point() || entry.is_directory() {
+                // Fall back to symlink_metadata for reparse points and
+                // directories. On NTFS, parent directory index entries
+                // ($FILE_NAME) do not update LastWriteTime when children are
+                // written inside a subdirectory, whereas authority.rs reads
+                // $STANDARD_INFORMATION via symlink_metadata. Reading
+                // directories directly preserves exact deletion authority
+                // parity while keeping regular files on the bulk path.
                 match read_file_info(&path) {
                     Ok(info) => out.push_back(DirectoryObservation::Entry(info)),
                     Err(error) => out.push_back(DirectoryObservation::Error { path, error }),
                 }
                 return Ok(());
             }
-            let is_dir = entry.is_directory();
             let logical_bytes = u64::try_from(entry.end_of_file).unwrap_or(0);
             let allocated_bytes = Some(u64::try_from(entry.allocation_size).unwrap_or(0));
             let modified_epoch = filetime_to_unix_epoch(entry.last_write_time);
             let accessed_epoch = Some(filetime_to_unix_epoch(entry.last_access_time));
-            let kind = if is_dir {
-                MetadataKind::Dir
-            } else {
-                MetadataKind::File
-            };
             out.push_back(DirectoryObservation::Entry(FileInfo {
                 path,
                 logical_bytes,
@@ -650,11 +646,11 @@ mod directory_reader {
                 modified_epoch,
                 accessed_epoch,
                 is_symlink: false,
-                is_dir,
+                is_dir: false,
                 hardlink_count: None,
                 object_identity: None,
                 metadata_identity: MetadataIdentity {
-                    kind,
+                    kind: MetadataKind::File,
                     metadata_bytes: logical_bytes,
                     modified: (entry.last_write_time, 0),
                     changed_or_created: (entry.creation_time, i64::from(entry.file_attributes)),

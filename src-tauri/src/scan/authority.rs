@@ -857,9 +857,88 @@ pub(crate) fn metadata_identity_from_metadata(
     }
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn encode_windows_wide_units(units: &[u16]) -> Vec<u16> {
+    const SLASH: u16 = b'/' as u16;
+    const BACKSLASH: u16 = b'\\' as u16;
+    const QUESTION: u16 = b'?' as u16;
+    const DOT: u16 = b'.' as u16;
+    const COLON: u16 = b':' as u16;
+    // Windows legacy directory path limit is 248 UTF-16 code units (MAX_PATH
+    // 260 minus an 8.3 filename). Prefix extended-length `\\?\` when paths
+    // reach this boundary so raw `CreateFileW` matches `std::fs` long-path
+    // behavior.
+    const LONG_PATH_THRESHOLD: usize = 248;
+
+    let is_verbatim_or_device = units.len() >= 4
+        && units[0] == BACKSLASH
+        && units[1] == BACKSLASH
+        && (units[2] == QUESTION || units[2] == DOT)
+        && units[3] == BACKSLASH;
+
+    if is_verbatim_or_device || units.len() < LONG_PATH_THRESHOLD {
+        let mut out = Vec::with_capacity(units.len() + 1);
+        out.extend_from_slice(units);
+        out.push(0);
+        return out;
+    }
+
+    let is_unc = units.len() >= 2 && units[0] == BACKSLASH && units[1] == BACKSLASH;
+    let is_drive_abs = units.len() >= 3
+        && u8::try_from(units[0]).is_ok_and(|b| b.is_ascii_alphabetic())
+        && units[1] == COLON
+        && (units[2] == BACKSLASH || units[2] == SLASH);
+
+    if is_unc {
+        let prefix: [u16; 8] = [
+            BACKSLASH,
+            BACKSLASH,
+            QUESTION,
+            BACKSLASH,
+            b'U' as u16,
+            b'N' as u16,
+            b'C' as u16,
+            BACKSLASH,
+        ];
+        let mut out = Vec::with_capacity(prefix.len() + units.len() - 1);
+        out.extend_from_slice(&prefix);
+        out.extend(
+            units[2..]
+                .iter()
+                .map(|&u| if u == SLASH { BACKSLASH } else { u }),
+        );
+        out.push(0);
+        return out;
+    }
+
+    if is_drive_abs {
+        let prefix: [u16; 4] = [BACKSLASH, BACKSLASH, QUESTION, BACKSLASH];
+        let mut out = Vec::with_capacity(prefix.len() + units.len() + 1);
+        out.extend_from_slice(&prefix);
+        out.extend(
+            units
+                .iter()
+                .map(|&u| if u == SLASH { BACKSLASH } else { u }),
+        );
+        out.push(0);
+        return out;
+    }
+
+    let mut out = Vec::with_capacity(units.len() + 1);
+    out.extend_from_slice(units);
+    out.push(0);
+    out
+}
+
+#[cfg(windows)]
+pub(crate) fn encode_windows_wide_path(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt as _;
+    let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+    encode_windows_wide_units(&units)
+}
+
 #[cfg(windows)]
 fn windows_object_identity(path: &Path) -> io::Result<ObjectIdentity> {
-    use std::os::windows::ffi::OsStrExt as _;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FileIdInfo, GetFileInformationByHandleEx, FILE_FLAG_BACKUP_SEMANTICS,
@@ -867,11 +946,7 @@ fn windows_object_identity(path: &Path) -> io::Result<ObjectIdentity> {
         FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
 
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide = encode_windows_wide_path(path);
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -1008,5 +1083,38 @@ mod tests {
         assert_eq!(receipt.expected_count, 513);
         assert_eq!(receipt.visited_count, receipt.expected_count);
         assert_eq!(receipt.peak_pending_frames, 1);
+    }
+
+    #[test]
+    fn encode_windows_wide_units_prefixes_long_drive_and_unc_paths() {
+        let decode = |units: Vec<u16>| {
+            assert_eq!(units.last(), Some(&0));
+            String::from_utf16(&units[..units.len() - 1]).expect("valid UTF-16")
+        };
+
+        let short = r"C:\Users\demo\cache";
+        let short_units: Vec<u16> = short.encode_utf16().collect();
+        assert_eq!(decode(encode_windows_wide_units(&short_units)), short);
+
+        let long_drive = format!(r"C:\Users\demo\{}\file.bin", "d00\\".repeat(70));
+        let long_drive_units: Vec<u16> = long_drive.encode_utf16().collect();
+        assert_eq!(
+            decode(encode_windows_wide_units(&long_drive_units)),
+            format!(r"\\?\{long_drive}")
+        );
+
+        let long_unc = format!(r"\\server\share\{}\file.bin", "d00\\".repeat(70));
+        let long_unc_units: Vec<u16> = long_unc.encode_utf16().collect();
+        assert_eq!(
+            decode(encode_windows_wide_units(&long_unc_units)),
+            format!(r"\\?\UNC\{}", &long_unc[2..])
+        );
+
+        let already_verbatim = format!(r"\\?\C:\Users\demo\{}", "d00\\".repeat(70));
+        let verbatim_units: Vec<u16> = already_verbatim.encode_utf16().collect();
+        assert_eq!(
+            decode(encode_windows_wide_units(&verbatim_units)),
+            already_verbatim
+        );
     }
 }

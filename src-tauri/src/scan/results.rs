@@ -8211,18 +8211,22 @@ mod tests {
         std::fs::write(&chrome_file, vec![b'c'; 2_048]).expect("chrome file");
         std::fs::write(&custom_file, vec![b'n'; 2_048]).expect("custom file");
 
-        let canonical_home = std::fs::canonicalize(home.path()).expect("canonical home");
-        let canonical_chrome = std::fs::canonicalize(&chrome_file).expect("canonical chrome");
-        let canonical_custom_dir =
-            std::fs::canonicalize(&custom_npm).expect("canonical custom dir");
+        let canonical_home = crate::scan::authority::canonicalize_existing_path(home.path())
+            .expect("canonical home");
+        let canonical_chrome = crate::scan::authority::canonicalize_existing_path(&chrome_file)
+            .expect("canonical chrome");
+        let canonical_custom_dir = crate::scan::authority::canonicalize_existing_path(&custom_npm)
+            .expect("canonical custom dir");
         let canonical_custom_file =
-            std::fs::canonicalize(&custom_file).expect("canonical custom file");
+            crate::scan::authority::canonicalize_existing_path(&custom_file)
+                .expect("canonical custom file");
 
         let mut opts = options(canonical_home.clone());
         opts.home_path = canonical_home.to_string_lossy().into_owned();
         opts.large_bytes = 1_024;
         opts.preserve_prefixes = vec![
-            std::fs::canonicalize(&chrome_cache).expect("canonical chrome cache"),
+            crate::scan::authority::canonicalize_existing_path(&chrome_cache)
+                .expect("canonical chrome cache"),
             canonical_custom_dir.clone(),
         ];
 
