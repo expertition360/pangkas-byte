@@ -63,6 +63,39 @@ Pangkas Byte is public beta software that deletes files you confirm for cleanup.
    batches with per-item failure reporting, owner-process skips, retry, and
    one-click restore.
 
+## Comparison
+
+Pangkas Byte builds on workflows popularized by
+[TreeSize](https://www.jam-software.com/treesize) and
+[GNOME Disk Usage Analyzer (Baobab)](https://apps.gnome.org/Baobab/). Each tool
+solves a different set of priorities:
+
+| Capability                | Pangkas Byte (Public Beta)                                             | TreeSize (Free / Professional)                                      | GNOME Disk Usage Analyzer (Baobab)                    |
+| ------------------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------- | ----------------------------------------------------- |
+| Platforms                 | macOS, Linux, Windows                                                  | Windows only                                                        | Linux and Unix-like desktops                          |
+| License                   | Open source (`MIT OR Apache-2.0`)                                      | Proprietary (Freeware for personal use; paid Professional)          | Open source (`GPL-2.0-or-later`)                      |
+| Core scan engine          | Parallel Rust walker with OS bulk APIs and disk-backed SQLite store    | Direct NTFS Master File Table (MFT) parsing on local Windows drives | Native GTK / GIO directory traversal                  |
+| Visualizations            | Explorer treegrid + inline bars + Rings Chart + Treemap Chart          | Explorer tree + inline bars + Treemap + charts (Pro)                | Folder list + Rings Chart + Treemap Chart             |
+| Cleanup recommendations   | Built-in 21-category rule pack, additive score, hard vetoes, receipts  | Manual review; custom search filters and duplicate finder (Pro)     | Analysis only (manual delete/trash per folder)        |
+| Safe batch cleanup        | Category-grouped review, Trash-first, owner-process skips, restore log | Explorer delete / bulk move and archive actions (Pro)               | Single-item move to Trash                             |
+| Remote and cloud targets  | Local volumes and mounted filesystems (remote mounts marked estimated) | SMB, SharePoint, OneDrive, Google Drive, S3, Azure, MTP (Pro)       | Local volumes and GIO/GVfs mounts (SFTP, SMB, WebDAV) |
+| Binary maturity & signing | Public beta; unsigned builds (`SHA256SUMS.txt` provided)               | Mature, code-signed Windows installers                              | Mature, distro-packaged native GTK application        |
+
+### When to Choose Each Tool
+
+- **Choose TreeSize** if you work on Windows and want the fastest possible
+  scans on massive local NTFS volumes (via raw MFT parsing), code-signed
+  installers, or enterprise reporting, duplicate search, scheduled scans, and
+  cloud-bucket analysis in TreeSize Professional.
+- **Choose GNOME Baobab** if you run Linux/GNOME and want a lightweight,
+  distro-native GTK application with zero webview overhead and built-in GVfs
+  remote-mount scanning for quick visual inspection.
+- **Choose Pangkas Byte** if you want one open-source, MIT/Apache-2.0 desktop
+  tool across macOS, Linux, and Windows that pairs a TreeSize-style Explorer and
+  Baobab-style Rings/Treemap charts with explainable **Safe to clean** vs.
+  **Review first** receipts, running-owner protection, and Trash-first batch
+  cleanup with one-click restore.
+
 ## How It Works Internally
 
 Pangkas Byte splits disk analysis into four bounded stages: **scan setup**,
@@ -365,6 +398,23 @@ cargo test --manifest-path src-tauri/Cargo.toml
   [SECURITY.md](SECURITY.md).
 - Contribution workflow and rule-pack guidelines: see
   [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Credits and Inspiration
+
+Pangkas Byte's interface and workflow draw direct inspiration from two classic
+disk-usage utilities:
+
+- **[TreeSize](https://www.jam-software.com/treesize)** (JAM Software) for the
+  parent-first, largest-first directory Explorer table, inline size-share bars,
+  and compact disk-utility command bar.
+- **[GNOME Disk Usage Analyzer (Baobab)](https://apps.gnome.org/Baobab/)**
+  ([source on GNOME GitLab](https://gitlab.gnome.org/GNOME/baobab)) for the
+  concentric **Rings Chart** paired with a **Treemap Chart** switcher and clean
+  visual hierarchy.
+
+Pangkas Byte is an independent clean-room open-source implementation and is not
+affiliated with, endorsed by, or derived from code belonging to JAM Software or
+the GNOME Project.
 
 ## License and Branding
 
