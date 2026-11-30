@@ -389,7 +389,7 @@ mod directory_reader {
     enum ReaderMode {
         Bulk(BulkReader),
         Standard {
-            entries: Option<fs::ReadDir>,
+            entries: Option<Box<fs::ReadDir>>,
             buffered: VecDeque<DirectoryObservation>,
         },
     }
@@ -491,7 +491,7 @@ mod directory_reader {
             let ReaderMode::Standard { entries, buffered } = &mut self.mode else {
                 return;
             };
-            let Some(read_dir) = entries.as_mut() else {
+            let Some(read_dir) = entries.as_deref_mut() else {
                 return;
             };
             while buffered.len() < MAX_BUFFERED_DIRECTORY_ENTRIES {
@@ -522,7 +522,7 @@ mod directory_reader {
 
     fn entries_from_path(path: &Path) -> io::Result<ReaderMode> {
         Ok(ReaderMode::Standard {
-            entries: Some(fs::read_dir(path)?),
+            entries: Some(Box::new(fs::read_dir(path)?)),
             buffered: VecDeque::new(),
         })
     }
@@ -712,7 +712,7 @@ mod directory_reader {
     enum ReaderMode {
         Bulk(BulkReader),
         Standard {
-            entries: Option<fs::ReadDir>,
+            entries: Option<Box<fs::ReadDir>>,
             buffered: VecDeque<DirectoryObservation>,
         },
     }
@@ -743,7 +743,7 @@ mod directory_reader {
                             let mut reader = Self {
                                 parent,
                                 mode: ReaderMode::Standard {
-                                    entries: Some(entries),
+                                    entries: Some(Box::new(entries)),
                                     buffered: VecDeque::new(),
                                 },
                             };
@@ -822,7 +822,7 @@ mod directory_reader {
             let ReaderMode::Standard { entries, buffered } = &mut self.mode else {
                 return;
             };
-            let Some(read_dir) = entries.as_mut() else {
+            let Some(read_dir) = entries.as_deref_mut() else {
                 return;
             };
             while buffered.len() < MAX_BUFFERED_DIRECTORY_ENTRIES {
