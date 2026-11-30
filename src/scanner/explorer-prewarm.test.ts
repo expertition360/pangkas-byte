@@ -6,9 +6,13 @@ import type {
 } from '../domain/result-model'
 import {
   EXPLORER_PREWARM_FOLDER_LIMIT,
+  EXPLORER_PREWARM_HOVER_DELAY_MS,
   EXPLORER_PREWARM_KEY_LIMIT,
+  EXPLORER_PREWARM_LOW_END_FOLDER_LIMIT,
+  EXPLORER_PREWARM_LOW_END_HOVER_DELAY_MS,
   explorerExpansionPrewarmQuery,
   explorerInitialPrewarmPlan,
+  explorerPrewarmBudget,
   explorerPrewarmKey,
   explorerWindowQuery,
 } from './explorer-prewarm'
@@ -206,5 +210,43 @@ describe('explorer prewarm planning', () => {
   it('keeps the remembered-decision bound small', () => {
     expect(EXPLORER_PREWARM_KEY_LIMIT).toBeLessThanOrEqual(64)
     expect(EXPLORER_PREWARM_FOLDER_LIMIT).toBeLessThanOrEqual(8)
+  })
+
+  it('scales speculative prewarm down on low-core or low-memory hosts', () => {
+    const lowCore = explorerPrewarmBudget(4, 16)
+    expect(lowCore).toEqual({
+      folderLimit: EXPLORER_PREWARM_LOW_END_FOLDER_LIMIT,
+      warmNeighborPages: false,
+      hoverDelayMs: EXPLORER_PREWARM_LOW_END_HOVER_DELAY_MS,
+    })
+
+    const lowMemory = explorerPrewarmBudget(8, 4)
+    expect(lowMemory.folderLimit).toBe(EXPLORER_PREWARM_LOW_END_FOLDER_LIMIT)
+    expect(lowMemory.warmNeighborPages).toBe(false)
+
+    const highEnd = explorerPrewarmBudget(12, 24)
+    expect(highEnd).toEqual({
+      folderLimit: EXPLORER_PREWARM_FOLDER_LIMIT,
+      warmNeighborPages: true,
+      hoverDelayMs: EXPLORER_PREWARM_HOVER_DELAY_MS,
+    })
+
+    const constrainedPlan = explorerInitialPrewarmPlan(
+      window({
+        pageIndex: 1,
+        pageCount: 3,
+        rows: [
+          row({ path: '/Users/demo/big', name: 'big' }),
+          row({ path: '/Users/demo/second', name: 'second' }),
+        ],
+      }),
+      selection,
+      lowCore.folderLimit,
+      lowCore.warmNeighborPages,
+    )
+    expect(constrainedPlan.windowQueries).toEqual([])
+    expect(constrainedPlan.childrenQueries.map((q) => q.parentPath)).toEqual([
+      '/Users/demo/big',
+    ])
   })
 })

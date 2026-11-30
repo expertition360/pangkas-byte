@@ -3,8 +3,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ScanningScreen, type ScanActivity } from './scanning-screen'
 
-const POSTWALK_PHASES = [
-  'finalizing',
+const NON_CANCELLABLE_POSTWALK_PHASES = [
   'decoding',
   'classifying',
   'preparing',
@@ -98,8 +97,32 @@ describe('ScanningScreen', () => {
     expect(onCancel).toHaveBeenCalledTimes(1)
   })
 
-  for (const phase of POSTWALK_PHASES) {
-    it(`maps the ${phase} phase to one finishing status`, () => {
+  it('maps the finalizing phase to one finishing status while keeping Cancel enabled', () => {
+    const onCancel = vi.fn()
+    const view = renderScreen({
+      progress: { phase: 'finalizing' },
+      onCancel,
+    })
+    const text = view.container.textContent ?? ''
+
+    expect(text.match(/Finishing scan…/g)).toHaveLength(1)
+    expect(text).toContain('Preparing the results for Explorer.')
+    expect(text).toContain('Finished walking /Users/demo/Library')
+    expect(text).not.toContain('Walking files')
+    expect(view.container.querySelector('.pb-stage-list')).toBeNull()
+    for (const label of REMOVED_STAGE_LABELS) {
+      expect(text).not.toContain(label)
+    }
+
+    const button = view.container.querySelector('button')
+    expect(button?.textContent).toBe('Cancel and keep partial results')
+    expect(button?.disabled).toBe(false)
+    act(() => button?.click())
+    expect(onCancel).toHaveBeenCalledTimes(1)
+  })
+
+  for (const phase of NON_CANCELLABLE_POSTWALK_PHASES) {
+    it(`maps the ${phase} phase to one finishing status with Cancel disabled`, () => {
       const view = renderScreen({ progress: { phase } })
       const text = view.container.textContent ?? ''
 

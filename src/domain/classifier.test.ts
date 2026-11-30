@@ -229,6 +229,204 @@ describe('verdict classifier', () => {
     expect(doc.verdict).toBe('review')
     expect(doc.vetoes.some((v) => v.includes('personal folders'))).toBe(true)
   })
+
+  it('promotes uncategorized stale regenerable files in OS temp/cache locations via 5-signal heuristic', () => {
+    const staleTmp = classifyItem(
+      input({
+        path: '/tmp/unknown-tool/dump.tmp',
+        logicalBytes: 60 * 1024 * 1024,
+        modifiedTime: ctx.nowEpochSecs - 45 * 86_400,
+      }),
+      ctx,
+      pack,
+    )
+    expect(staleTmp.category).toBeUndefined()
+    expect(staleTmp.verdict).toBe('safe')
+    expect(staleTmp.score).toBeGreaterThanOrEqual(pack.promotionThreshold)
+    expect(staleTmp.signals.some((s) => s.id === 'location')).toBe(true)
+    expect(staleTmp.signals.some((s) => s.id === 'extension')).toBe(true)
+
+    const staleHomeCache = classifyItem(
+      input({
+        path: '/Users/ada/Library/Caches/UnknownTool/old.log',
+        logicalBytes: 60 * 1024 * 1024,
+        modifiedTime: ctx.nowEpochSecs - 45 * 86_400,
+      }),
+      ctx,
+      pack,
+    )
+    expect(staleHomeCache.verdict).toBe('safe')
+
+    // Fresh or non-regenerable files in /tmp stay Review first.
+    const freshTmp = classifyItem(
+      input({
+        path: '/tmp/unknown-tool/active.tmp',
+        logicalBytes: 60 * 1024 * 1024,
+        modifiedTime: ctx.nowEpochSecs - 3_600,
+      }),
+      ctx,
+      pack,
+    )
+    expect(freshTmp.verdict).toBe('review')
+
+    const staleUnknownExt = classifyItem(
+      input({
+        path: '/tmp/unknown-tool/archive.zip',
+        logicalBytes: 60 * 1024 * 1024,
+        modifiedTime: ctx.nowEpochSecs - 45 * 86_400,
+      }),
+      ctx,
+      pack,
+    )
+    expect(staleUnknownExt.verdict).toBe('review')
+
+    // Directories inside /tmp are never auto-promoted heuristically.
+    const tmpDir = classifyItem(
+      input({
+        path: '/tmp/unknown-tool',
+        logicalBytes: 500 * 1024 * 1024,
+        modifiedTime: null,
+        isDir: true,
+      }),
+      ctx,
+      pack,
+    )
+    expect(tmpDir.verdict).toBe('review')
+  })
+
+  it('matches Linux system-absolute crash reports and expanded developer/browser categories', () => {
+    const linuxCtx: ClassifyContext = {
+      ...ctx,
+      homePath: '/home/ada',
+      platform: 'linux',
+    }
+    const coredump = classifyItem(
+      input({
+        path: '/var/lib/systemd/coredump/core.app.1000.zst',
+        logicalBytes: 50 * 1024 * 1024,
+        modifiedTime: ctx.nowEpochSecs - 100 * 86_400,
+      }),
+      linuxCtx,
+      pack,
+    )
+    expect(coredump.category?.id).toBe('crash-reports')
+    expect(coredump.verdict).toBe('review')
+
+    const cargoRegistry = classifyItem(
+      input({
+        path: '/Users/ada/.cargo/registry/cache/index.crates.io/a.crate',
+      }),
+      ctx,
+      pack,
+    )
+    expect(cargoRegistry.category?.id).toBe('cargo-registry-cache')
+    expect(cargoRegistry.verdict).toBe('safe')
+
+    const cargoGit = classifyItem(
+      input({ path: '/Users/ada/.cargo/git/checkouts/repo/head' }),
+      ctx,
+      pack,
+    )
+    expect(cargoGit.category?.id).toBe('cargo-git-cache')
+    expect(cargoGit.verdict).toBe('review')
+
+    const bunCache = classifyItem(
+      input({ path: '/Users/ada/.bun/install/cache/pkg.tgz' }),
+      ctx,
+      pack,
+    )
+    expect(bunCache.category?.id).toBe('bun-cache')
+    expect(bunCache.verdict).toBe('safe')
+
+    const homebrew = classifyItem(
+      input({
+        path: '/Users/ada/Library/Caches/Homebrew/downloads/foo.tar.gz',
+      }),
+      ctx,
+      pack,
+    )
+    expect(homebrew.category?.id).toBe('homebrew-cache')
+    expect(homebrew.verdict).toBe('safe')
+
+    const gradle = classifyItem(
+      input({ path: '/Users/ada/.gradle/caches/modules-2/files-2.1/x.jar' }),
+      ctx,
+      pack,
+    )
+    expect(gradle.category?.id).toBe('gradle-cache')
+    expect(gradle.verdict).toBe('review')
+
+    const thumbs = classifyItem(
+      input({ path: '/Users/ada/Library/QuickLook/thumbnails.data' }),
+      ctx,
+      pack,
+    )
+    expect(thumbs.category?.id).toBe('thumbnail-caches')
+    expect(thumbs.ownerProcessNames).toEqual([])
+    expect(thumbs.verdict).toBe('safe')
+  })
+
+  it('protects Videos, .config, .local/share, and AppData/Roaming', () => {
+    for (const protectedPath of [
+      '/Users/ada/Videos/clip.mp4',
+      '/Users/ada/.config/gh/hosts.yml',
+      '/Users/ada/.local/share/keyrings/login.keyring',
+    ]) {
+      const receipt = classifyItem(
+        input({
+          path: protectedPath,
+          logicalBytes: 500 * 1024 * 1024,
+          modifiedTime: ctx.nowEpochSecs - 400 * 86_400,
+        }),
+        ctx,
+        pack,
+      )
+      expect(receipt.verdict).toBe('review')
+      expect(receipt.vetoes.some((v) => v.includes('personal folders'))).toBe(
+        true,
+      )
+    }
+
+    const winRoaming = classifyItem(
+      input({
+        path: 'C:\\Users\\ada\\AppData\\Roaming\\Code\\User\\settings.json',
+      }),
+      { ...ctx, homePath: 'C:\\Users\\ada', platform: 'win32' },
+      pack,
+    )
+    expect(winRoaming.verdict).toBe('review')
+    expect(winRoaming.vetoes.some((v) => v.includes('personal folders'))).toBe(
+      true,
+    )
+  })
+
+  it('vetoes promotion when an owning application is running', () => {
+    const runningCtx: ClassifyContext = {
+      ...ctx,
+      runningProcessNames: ['Google Chrome', 'chrome.exe'],
+    }
+    const chromeCache = classifyItem(
+      input({
+        path: '/Users/ada/Library/Caches/Google/Chrome/Default/Cache/f_01',
+      }),
+      runningCtx,
+      pack,
+    )
+    expect(chromeCache.verdict).toBe('review')
+    expect(
+      chromeCache.vetoes.some(
+        (v) => v === 'owning application is running: Google Chrome, chrome',
+      ),
+    ).toBe(true)
+
+    // Unrelated running apps do not block npm-cache.
+    const npmCache = classifyItem(
+      input({ path: '/Users/ada/.npm/_cacache/index.json' }),
+      runningCtx,
+      pack,
+    )
+    expect(npmCache.verdict).toBe('safe')
+  })
 })
 
 describe('rule pack resolution', () => {

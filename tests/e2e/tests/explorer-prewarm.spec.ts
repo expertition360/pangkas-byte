@@ -169,4 +169,62 @@ test('prefetched Explorer branches stay warm without blocking browsing', async (
   } finally {
     await coarseContext.close()
   }
+
+  // When: the same Explorer opens on a constrained low-end device (2 cores / 2 GiB).
+  const lowEndContext = await browser.newContext({
+    viewport: { width: 1024, height: 720 },
+  })
+  try {
+    await lowEndContext.addInitScript(() => {
+      Object.defineProperty(Navigator.prototype, 'hardwareConcurrency', {
+        configurable: true,
+        get: () => 2,
+      })
+      Object.defineProperty(Navigator.prototype, 'deviceMemory', {
+        configurable: true,
+        get: () => 2,
+      })
+    })
+    await installLargeTreeFixture(lowEndContext)
+    const lowEndPage = await lowEndContext.newPage()
+    const lowEndErrors: string[] = []
+    lowEndPage.on('pageerror', (error) => {
+      lowEndErrors.push(error.message)
+    })
+    await openLargeScan(lowEndPage, `${origin}/`)
+
+    const lowEndLoader = lowEndPage.getByTestId('app-blocking-loader')
+    const lowEndControl = await treeControl(lowEndPage)
+    await expect
+      .poll(async () => (await readCounters(lowEndControl)).treeChildren, {
+        timeout: 15_000,
+      })
+      .toBeGreaterThan(0)
+    const lowEndInitial = await settleCounters(lowEndPage, lowEndControl)
+
+    // Then: low-end initial warmup stays capped to root + 1 warmed folder without neighbor page churn.
+    expect(lowEndInitial.treeChildren).toBeLessThanOrEqual(2)
+    expect(lowEndInitial.treeWindow).toBeLessThanOrEqual(2)
+    await expect(lowEndLoader).toBeHidden()
+
+    // And: keyboard navigation and folder expansion stay responsive without horizontal page overflow.
+    const lowEndNpmRow = treeRow(lowEndPage, '/Users/demo/.npm')
+    await expect(lowEndNpmRow).toBeVisible()
+    await lowEndNpmRow.focus()
+    await lowEndPage.keyboard.press('ArrowRight')
+    await expect(lowEndLoader).toBeHidden()
+    const lowEndBoundary = treeRow(lowEndPage, fixture.boundaryPath)
+    await expect(lowEndBoundary).toBeVisible({ timeout: 5_000 })
+    await lowEndPage.keyboard.press('ArrowDown')
+    await expect(lowEndPage.getByTestId('explorer-details')).toBeVisible()
+    const horizontalOverflow = await lowEndPage.evaluate(
+      () =>
+        document.documentElement.scrollWidth -
+        document.documentElement.clientWidth,
+    )
+    expect(horizontalOverflow).toBeLessThanOrEqual(1)
+    expect(lowEndErrors).toEqual([])
+  } finally {
+    await lowEndContext.close()
+  }
 })

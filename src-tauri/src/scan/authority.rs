@@ -105,27 +105,40 @@ impl ScanAuthorization {
         &self.scan_id
     }
 
-    pub fn item(&self, path: &Path) -> Option<AuthorizedItem> {
+    /// Open a reusable validation session backed by a single read-only SQLite
+    /// connection (or the in-memory slice) so multi-item batches avoid
+    /// reopening the store on every item lookup and tree revalidation.
+    pub fn open_session(&self) -> Result<AuthorizationSession<'_>, String> {
         match &self.source {
-            AuthorizationSource::Memory(items) => items
-                .binary_search_by(|candidate| candidate.path.as_path().cmp(path))
-                .ok()
-                .map(|index| items[index].clone()),
+            AuthorizationSource::Memory(items) => Ok(AuthorizationSession {
+                authority: self,
+                backend: SessionBackend::Memory(items),
+            }),
             AuthorizationSource::Store(store_path) => {
-                let connection = open_read_only(store_path).ok()?;
-                load_store_item(&connection, path).ok().flatten()
+                let connection = open_read_only(store_path)?;
+                let platform =
+                    String::from_utf8(read_meta(&connection, "platform")?).map_err(|error| {
+                        format!("scan store platform metadata is not valid UTF-8: {error}")
+                    })?;
+                Ok(AuthorizationSession {
+                    authority: self,
+                    backend: SessionBackend::Store {
+                        connection,
+                        platform,
+                    },
+                })
             }
         }
+    }
+
+    pub fn item(&self, path: &Path) -> Option<AuthorizedItem> {
+        self.open_session().ok()?.item(path)
     }
 
     /// Re-walk a selected directory without following symlinks and prove that
     /// its complete current object set still matches the scan snapshot.
     pub fn validate_item_tree(&self, selected: &AuthorizedItem) -> Result<(), String> {
-        if let AuthorizationSource::Store(store_path) = &self.source {
-            return validate_store_item_tree(store_path, selected);
-        }
-
-        self.validate_memory_item_tree(selected)
+        self.open_session()?.validate_item_tree(selected)
     }
 
     #[cfg(test)]
@@ -133,11 +146,13 @@ impl ScanAuthorization {
         &self,
         selected: &AuthorizedItem,
     ) -> Result<TreeValidationReceipt, String> {
-        match &self.source {
-            AuthorizationSource::Store(store_path) => {
-                validate_store_item_tree_receipt(store_path, selected)
-            }
-            AuthorizationSource::Memory(_) => {
+        let session = self.open_session()?;
+        match &session.backend {
+            SessionBackend::Store {
+                connection,
+                platform,
+            } => validate_store_item_tree_receipt(connection, platform, selected),
+            SessionBackend::Memory(_) => {
                 Err("tree validation receipt requires a disk-backed authority".to_owned())
             }
         }
@@ -214,8 +229,84 @@ impl ScanAuthorization {
     }
 }
 
+enum SessionBackend<'a> {
+    Memory(&'a [AuthorizedItem]),
+    Store {
+        connection: Connection,
+        platform: String,
+    },
+}
+
+/// Reusable authority session holding one read-only SQLite connection across
+/// an entire cleanup preflight and mutation batch.
+pub struct AuthorizationSession<'a> {
+    authority: &'a ScanAuthorization,
+    backend: SessionBackend<'a>,
+}
+
+impl AuthorizationSession<'_> {
+    pub fn item(&self, path: &Path) -> Option<AuthorizedItem> {
+        match &self.backend {
+            SessionBackend::Memory(items) => items
+                .binary_search_by(|candidate| candidate.path.as_path().cmp(path))
+                .ok()
+                .map(|index| items[index].clone()),
+            SessionBackend::Store {
+                connection,
+                platform,
+            } => load_store_item_with_dir_id(connection, path, platform)
+                .ok()
+                .flatten()
+                .map(|(item, _)| item),
+        }
+    }
+
+    /// Fast O(1) identity check on the selected root object without a full
+    /// recursive subtree walk. Used between preflight and non-mutating
+    /// Trash preparation; full [`Self::validate_item_tree`] still runs
+    /// immediately before every OS mutation.
+    pub fn validate_item_identity(&self, selected: &AuthorizedItem) -> Result<(), String> {
+        if selected.kind == ItemKind::Dir && !selected.directory_complete {
+            return Err(format!(
+                "directory has incomplete scan coverage: {:?}",
+                selected.path
+            ));
+        }
+        let current = read_metadata_identity(&selected.path)
+            .map_err(|error| format!("cannot revalidate {:?}: {error}", selected.path))?;
+        if current != selected.identity {
+            return Err(format!(
+                "item identity changed since scan: {:?}",
+                selected.path
+            ));
+        }
+        let current_kind = if current.kind == MetadataKind::Dir {
+            ItemKind::Dir
+        } else {
+            ItemKind::File
+        };
+        if current_kind != selected.kind {
+            return Err(format!("item kind changed since scan: {:?}", selected.path));
+        }
+        Ok(())
+    }
+
+    /// Re-walk a selected directory without following symlinks and prove that
+    /// its complete current object set still matches the scan snapshot.
+    pub fn validate_item_tree(&self, selected: &AuthorizedItem) -> Result<(), String> {
+        match &self.backend {
+            SessionBackend::Store {
+                connection,
+                platform,
+            } => validate_store_item_tree(connection, platform, selected),
+            SessionBackend::Memory(_) => self.authority.validate_memory_item_tree(selected),
+        }
+    }
+}
+
 struct RawStoreAuthorizedItem {
-    path: String,
+    dir_id: Option<i64>,
+    path: Option<String>,
     parent_path: Option<String>,
     kind: i64,
     logical_bytes: i64,
@@ -231,69 +322,133 @@ struct RawStoreAuthorizedItem {
     object_file_id: Option<Vec<u8>>,
 }
 
-fn load_store_item(connection: &Connection, path: &Path) -> Result<Option<AuthorizedItem>, String> {
-    let platform = String::from_utf8(read_meta(connection, "platform")?)
-        .map_err(|error| format!("scan store platform metadata is not valid UTF-8: {error}"))?;
-    load_store_item_with_platform(connection, path, &platform)
-}
-
-fn load_store_item_with_platform(
+fn load_store_item_with_dir_id(
     connection: &Connection,
     path: &Path,
     platform: &str,
-) -> Result<Option<AuthorizedItem>, String> {
+) -> Result<Option<(AuthorizedItem, Option<i64>)>, String> {
     let path_text = path.to_string_lossy();
     let raw = connection
-        .query_row(
-            "SELECT path, parent_path, kind, logical_bytes, directory_complete,
+        .prepare_cached(
+            "SELECT dir_id, path, parent_path, kind, logical_bytes, directory_complete,
                     metadata_kind, metadata_bytes, modified_secs, modified_nanos,
                     changed_secs, changed_nanos, object_device, object_inode,
                     object_file_id
                FROM entries
               WHERE path = ?1 AND deletion_authorized = 1
               LIMIT 1",
-            params![path_text.as_ref()],
-            raw_store_item_from_row,
         )
+        .map_err(|error| error.to_string())?
+        .query_row(params![path_text.as_ref()], raw_store_item_from_row)
+        .optional()
+        .map_err(|error| error.to_string())?;
+    if let Some(raw) = raw {
+        let dir_id = raw.dir_id;
+        return Ok(Some((
+            decode_store_item(raw, platform, None, None)?,
+            dir_id,
+        )));
+    }
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok(None);
+    };
+    let parent_text = parent.to_string_lossy();
+    let parent_dir_id: Option<i64> = connection
+        .prepare_cached("SELECT dir_id FROM entries WHERE path = ?1 AND kind = 0 LIMIT 1")
+        .map_err(|error| error.to_string())?
+        .query_row(params![parent_text.as_ref()], |row| row.get(0))
+        .optional()
+        .map_err(|error| error.to_string())?
+        .flatten();
+    let Some(parent_dir_id) = parent_dir_id else {
+        return Ok(None);
+    };
+    load_store_child_by_parent(
+        connection,
+        parent_dir_id,
+        parent_text.as_ref(),
+        path_text.as_ref(),
+        &name.to_string_lossy(),
+        platform,
+    )
+}
+
+fn load_store_child_by_parent(
+    connection: &Connection,
+    parent_dir_id: i64,
+    parent_path: &str,
+    child_path: &str,
+    child_name: &str,
+    platform: &str,
+) -> Result<Option<(AuthorizedItem, Option<i64>)>, String> {
+    let raw = connection
+        .prepare_cached(
+            "SELECT dir_id, path, parent_path, kind, logical_bytes, directory_complete,
+                    metadata_kind, metadata_bytes, modified_secs, modified_nanos,
+                    changed_secs, changed_nanos, object_device, object_inode,
+                    object_file_id
+               FROM entries
+              WHERE parent_id = ?1 AND name = ?2 AND deletion_authorized = 1
+              LIMIT 1",
+        )
+        .map_err(|error| error.to_string())?
+        .query_row(params![parent_dir_id, child_name], raw_store_item_from_row)
         .optional()
         .map_err(|error| error.to_string())?;
     let Some(raw) = raw else {
         return Ok(None);
     };
-    decode_store_item(raw, platform).map(Some)
+    let dir_id = raw.dir_id;
+    Ok(Some((
+        decode_store_item(raw, platform, Some(child_path), Some(parent_path))?,
+        dir_id,
+    )))
 }
 
 fn raw_store_item_from_row(row: &Row<'_>) -> rusqlite::Result<RawStoreAuthorizedItem> {
     Ok(RawStoreAuthorizedItem {
-        path: row.get(0)?,
-        parent_path: row.get(1)?,
-        kind: row.get(2)?,
-        logical_bytes: row.get(3)?,
-        directory_complete: row.get(4)?,
-        metadata_kind: row.get(5)?,
-        metadata_bytes: row.get(6)?,
-        modified_secs: row.get(7)?,
-        modified_nanos: row.get(8)?,
-        changed_secs: row.get(9)?,
-        changed_nanos: row.get(10)?,
-        object_device: row.get(11)?,
-        object_inode: row.get(12)?,
-        object_file_id: row.get(13)?,
+        dir_id: row.get(0)?,
+        path: row.get(1)?,
+        parent_path: row.get(2)?,
+        kind: row.get(3)?,
+        logical_bytes: row.get(4)?,
+        directory_complete: row.get(5)?,
+        metadata_kind: row.get(6)?,
+        metadata_bytes: row.get(7)?,
+        modified_secs: row.get(8)?,
+        modified_nanos: row.get(9)?,
+        changed_secs: row.get(10)?,
+        changed_nanos: row.get(11)?,
+        object_device: row.get(12)?,
+        object_inode: row.get(13)?,
+        object_file_id: row.get(14)?,
     })
 }
 
 fn decode_store_item(
     raw: RawStoreAuthorizedItem,
     platform: &str,
+    fallback_path: Option<&str>,
+    fallback_parent_path: Option<&str>,
 ) -> Result<AuthorizedItem, String> {
-    validate_metadata_path(&raw.path, "authorized entry path")?;
-    if raw.parent_path.is_none() {
+    let path = match (raw.path, fallback_path) {
+        (Some(path), _) => path,
+        (None, Some(path)) => path.to_owned(),
+        (None, None) => {
+            return Err("scan store authorized entry has no path".to_owned());
+        }
+    };
+    let parent_path = raw
+        .parent_path
+        .or_else(|| fallback_parent_path.map(str::to_owned));
+    validate_metadata_path(&path, "authorized entry path")?;
+    if parent_path.is_none() {
         return Err(format!(
             "scan store authorized entry has no parent path: {:?}",
-            raw.path
+            path
         ));
     }
-    validate_parent_path(&raw.path, raw.parent_path.as_deref())?;
+    validate_parent_path(&path, parent_path.as_deref())?;
     let kind = match raw.kind {
         0 => ItemKind::Dir,
         1 => ItemKind::File,
@@ -314,13 +469,10 @@ fn decode_store_item(
         raw.object_file_id,
     )?;
     let Some(object) = object else {
-        return Err(format!(
-            "scan store has no object identity for {:?}",
-            raw.path
-        ));
+        return Err(format!("scan store has no object identity for {:?}", path));
     };
     Ok(AuthorizedItem {
-        path: raw.path.into(),
+        path: path.into(),
         kind,
         logical_bytes: nonnegative_store_i64(raw.logical_bytes, "logical bytes")?,
         identity: MetadataIdentity {
@@ -447,7 +599,9 @@ fn decode_store_object_identity(
 }
 
 struct ValidationFrame {
+    dir_id: i64,
     path: PathBuf,
+    path_text: String,
     entries: fs::ReadDir,
 }
 
@@ -466,16 +620,21 @@ pub(crate) struct TreeValidationReceipt {
     pub peak_pending_frames: usize,
 }
 
-fn validate_store_item_tree(store_path: &Path, selected: &AuthorizedItem) -> Result<(), String> {
-    validate_store_item_tree_inner(store_path, selected).map(|_| ())
+fn validate_store_item_tree(
+    connection: &Connection,
+    platform: &str,
+    selected: &AuthorizedItem,
+) -> Result<(), String> {
+    validate_store_item_tree_inner(connection, platform, selected).map(|_| ())
 }
 
 #[cfg(test)]
 fn validate_store_item_tree_receipt(
-    store_path: &Path,
+    connection: &Connection,
+    platform: &str,
     selected: &AuthorizedItem,
 ) -> Result<TreeValidationReceipt, String> {
-    let stats = validate_store_item_tree_inner(store_path, selected)?;
+    let stats = validate_store_item_tree_inner(connection, platform, selected)?;
     Ok(TreeValidationReceipt {
         expected_count: stats.expected_count,
         visited_count: stats.visited_count,
@@ -484,7 +643,8 @@ fn validate_store_item_tree_receipt(
 }
 
 fn validate_store_item_tree_inner(
-    store_path: &Path,
+    connection: &Connection,
+    platform: &str,
     selected: &AuthorizedItem,
 ) -> Result<TreeValidationStats, String> {
     if selected.kind == ItemKind::Dir && !selected.directory_complete {
@@ -494,10 +654,7 @@ fn validate_store_item_tree_inner(
         ));
     }
 
-    let connection = open_read_only(store_path)?;
-    let platform = String::from_utf8(read_meta(&connection, "platform")?)
-        .map_err(|error| format!("scan store platform metadata is not valid UTF-8: {error}"))?;
-    let stored = load_store_item_with_platform(&connection, &selected.path, &platform)?
+    let (stored, root_dir_id) = load_store_item_with_dir_id(connection, &selected.path, platform)?
         .ok_or_else(|| {
             format!(
                 "path is not authorized by the scan store: {:?}",
@@ -512,16 +669,24 @@ fn validate_store_item_tree_inner(
     }
 
     let expected_count = if selected.kind == ItemKind::Dir {
-        store_descendant_count(&connection, &selected.path)?
+        let dir_id = root_dir_id.ok_or_else(|| {
+            format!(
+                "authorized directory is missing its directory id: {:?}",
+                selected.path
+            )
+        })?;
+        store_descendant_count(connection, dir_id)?
     } else {
         1
     };
     let mut visited_count = 0_u64;
     let mut stack = Vec::new();
-    if let Some(entries) =
-        validate_store_path(&connection, &platform, &selected.path, &mut visited_count)?
+    if let Some((dir_id, entries)) =
+        validate_loaded_store_item(&selected.path, &stored, root_dir_id, &mut visited_count)?
     {
         stack.push(ValidationFrame {
+            dir_id,
+            path_text: selected.path.to_string_lossy().into_owned(),
             path: selected.path.clone(),
             entries,
         });
@@ -539,17 +704,33 @@ fn validate_store_item_tree_inner(
             stack.pop();
             continue;
         };
-        let parent_path = stack
-            .last()
-            .map(|frame| frame.path.clone())
-            .unwrap_or_else(|| selected.path.clone());
+        let (parent_dir_id, parent_path, parent_path_text) = {
+            let frame = stack.last().expect("validation frame exists");
+            (frame.dir_id, frame.path.clone(), frame.path_text.clone())
+        };
         let entry =
             next.map_err(|error| format!("cannot revalidate a child of {parent_path:?}: {error}"))?;
         let path = entry.path();
-        if let Some(entries) =
-            validate_store_path(&connection, &platform, &path, &mut visited_count)?
+        let child_name = entry.file_name();
+        let child_path_text = path.to_string_lossy();
+        let (scanned, child_dir_id) = load_store_child_by_parent(
+            connection,
+            parent_dir_id,
+            &parent_path_text,
+            child_path_text.as_ref(),
+            &child_name.to_string_lossy(),
+            platform,
+        )?
+        .ok_or_else(|| format!("new item appeared after scan: {path:?}"))?;
+        if let Some((dir_id, entries)) =
+            validate_loaded_store_item(&path, &scanned, child_dir_id, &mut visited_count)?
         {
-            stack.push(ValidationFrame { path, entries });
+            stack.push(ValidationFrame {
+                dir_id,
+                path_text: child_path_text.into_owned(),
+                path,
+                entries,
+            });
             peak_pending_frames = peak_pending_frames.max(stack.len());
         }
     }
@@ -566,14 +747,12 @@ fn validate_store_item_tree_inner(
     })
 }
 
-fn validate_store_path(
-    connection: &Connection,
-    platform: &str,
+fn validate_loaded_store_item(
     path: &Path,
+    scanned: &AuthorizedItem,
+    dir_id: Option<i64>,
     visited_count: &mut u64,
-) -> Result<Option<fs::ReadDir>, String> {
-    let scanned = load_store_item_with_platform(connection, path, platform)?
-        .ok_or_else(|| format!("new item appeared after scan: {path:?}"))?;
+) -> Result<Option<(i64, fs::ReadDir)>, String> {
     let current = read_metadata_identity(path)
         .map_err(|error| format!("cannot revalidate {path:?}: {error}"))?;
     if current != scanned.identity {
@@ -592,61 +771,36 @@ fn validate_store_path(
         .ok_or_else(|| "directory validation count overflow".to_owned())?;
 
     if scanned.kind == ItemKind::Dir {
-        fs::read_dir(path)
-            .map(Some)
-            .map_err(|error| format!("cannot revalidate directory {path:?}: {error}"))
+        let dir_id = dir_id
+            .ok_or_else(|| format!("authorized directory is missing its directory id: {path:?}"))?;
+        let entries = fs::read_dir(path)
+            .map_err(|error| format!("cannot revalidate directory {path:?}: {error}"))?;
+        Ok(Some((dir_id, entries)))
     } else {
         Ok(None)
     }
 }
 
-fn descendant_range_bounds(parent_path: &str) -> Result<(String, String), String> {
-    let separator = if parent_path.contains('\\') && !parent_path.contains('/') {
-        '\\'
-    } else {
-        '/'
-    };
-    let mut lower = parent_path.to_owned();
-    if !lower.ends_with(separator) {
-        lower.push(separator);
-    }
-    let mut upper_bytes = lower.clone().into_bytes();
-    let last = upper_bytes
-        .last_mut()
-        .ok_or_else(|| "authority range bound is empty".to_owned())?;
-    *last = last
-        .checked_add(1)
-        .ok_or_else(|| "authority range bound overflowed".to_owned())?;
-    let upper = String::from_utf8(upper_bytes)
-        .map_err(|error| format!("authority range bound is not UTF-8: {error}"))?;
-    Ok((lower, upper))
-}
-
-fn store_descendant_count(connection: &Connection, path: &Path) -> Result<u64, String> {
-    let path_text = path.to_string_lossy();
-    let (lower, upper) = descendant_range_bounds(&path_text)?;
-    // Use exact UTF-8 binary range bounds so SQLite seeks `entries_path`
-    // directly and preserves case-sensitive boundaries on Linux.
-    let self_count: i64 = connection
-        .query_row(
-            "SELECT COUNT(*) FROM entries
-              WHERE path = ?1 AND deletion_authorized = 1",
-            params![path_text.as_ref()],
-            |row| row.get(0),
+fn store_descendant_count(connection: &Connection, root_dir_id: i64) -> Result<u64, String> {
+    // Traverse normalized parent_id links so both visible and folded
+    // authorized descendants are counted accurately in one indexed CTE.
+    let total: i64 = connection
+        .prepare_cached(
+            "WITH RECURSIVE sub(dir_id, authorized) AS (
+                 SELECT dir_id, deletion_authorized
+                   FROM entries
+                  WHERE dir_id = ?1
+                 UNION ALL
+                 SELECT e.dir_id, e.deletion_authorized
+                   FROM entries e
+                   JOIN sub s ON e.parent_id = s.dir_id
+                  WHERE s.dir_id IS NOT NULL
+             )
+             SELECT COUNT(*) FROM sub WHERE authorized = 1",
         )
+        .map_err(|error| error.to_string())?
+        .query_row(params![root_dir_id], |row| row.get(0))
         .map_err(|error| error.to_string())?;
-    let descendant_count: i64 = connection
-        .query_row(
-            "SELECT COUNT(*) FROM entries
-              WHERE path >= ?1 AND path < ?2 AND path != ?3
-                AND deletion_authorized = 1",
-            params![lower, upper, path_text.as_ref()],
-            |row| row.get(0),
-        )
-        .map_err(|error| error.to_string())?;
-    let total = self_count
-        .checked_add(descendant_count)
-        .ok_or_else(|| "authorized descendant count overflow".to_owned())?;
     nonnegative_store_i64(total, "authorized descendant count")
 }
 
@@ -703,9 +857,88 @@ pub(crate) fn metadata_identity_from_metadata(
     }
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn encode_windows_wide_units(units: &[u16]) -> Vec<u16> {
+    const SLASH: u16 = b'/' as u16;
+    const BACKSLASH: u16 = b'\\' as u16;
+    const QUESTION: u16 = b'?' as u16;
+    const DOT: u16 = b'.' as u16;
+    const COLON: u16 = b':' as u16;
+    // Windows legacy directory path limit is 248 UTF-16 code units (MAX_PATH
+    // 260 minus an 8.3 filename). Prefix extended-length `\\?\` when paths
+    // reach this boundary so raw `CreateFileW` matches `std::fs` long-path
+    // behavior.
+    const LONG_PATH_THRESHOLD: usize = 248;
+
+    let is_verbatim_or_device = units.len() >= 4
+        && units[0] == BACKSLASH
+        && units[1] == BACKSLASH
+        && (units[2] == QUESTION || units[2] == DOT)
+        && units[3] == BACKSLASH;
+
+    if is_verbatim_or_device || units.len() < LONG_PATH_THRESHOLD {
+        let mut out = Vec::with_capacity(units.len() + 1);
+        out.extend_from_slice(units);
+        out.push(0);
+        return out;
+    }
+
+    let is_unc = units.len() >= 2 && units[0] == BACKSLASH && units[1] == BACKSLASH;
+    let is_drive_abs = units.len() >= 3
+        && u8::try_from(units[0]).is_ok_and(|b| b.is_ascii_alphabetic())
+        && units[1] == COLON
+        && (units[2] == BACKSLASH || units[2] == SLASH);
+
+    if is_unc {
+        let prefix: [u16; 8] = [
+            BACKSLASH,
+            BACKSLASH,
+            QUESTION,
+            BACKSLASH,
+            b'U' as u16,
+            b'N' as u16,
+            b'C' as u16,
+            BACKSLASH,
+        ];
+        let mut out = Vec::with_capacity(prefix.len() + units.len() - 1);
+        out.extend_from_slice(&prefix);
+        out.extend(
+            units[2..]
+                .iter()
+                .map(|&u| if u == SLASH { BACKSLASH } else { u }),
+        );
+        out.push(0);
+        return out;
+    }
+
+    if is_drive_abs {
+        let prefix: [u16; 4] = [BACKSLASH, BACKSLASH, QUESTION, BACKSLASH];
+        let mut out = Vec::with_capacity(prefix.len() + units.len() + 1);
+        out.extend_from_slice(&prefix);
+        out.extend(
+            units
+                .iter()
+                .map(|&u| if u == SLASH { BACKSLASH } else { u }),
+        );
+        out.push(0);
+        return out;
+    }
+
+    let mut out = Vec::with_capacity(units.len() + 1);
+    out.extend_from_slice(units);
+    out.push(0);
+    out
+}
+
+#[cfg(windows)]
+pub(crate) fn encode_windows_wide_path(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt as _;
+    let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+    encode_windows_wide_units(&units)
+}
+
 #[cfg(windows)]
 fn windows_object_identity(path: &Path) -> io::Result<ObjectIdentity> {
-    use std::os::windows::ffi::OsStrExt as _;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FileIdInfo, GetFileInformationByHandleEx, FILE_FLAG_BACKUP_SEMANTICS,
@@ -713,11 +946,7 @@ fn windows_object_identity(path: &Path) -> io::Result<ObjectIdentity> {
         FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
 
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide = encode_windows_wide_path(path);
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -854,5 +1083,38 @@ mod tests {
         assert_eq!(receipt.expected_count, 513);
         assert_eq!(receipt.visited_count, receipt.expected_count);
         assert_eq!(receipt.peak_pending_frames, 1);
+    }
+
+    #[test]
+    fn encode_windows_wide_units_prefixes_long_drive_and_unc_paths() {
+        let decode = |units: Vec<u16>| {
+            assert_eq!(units.last(), Some(&0));
+            String::from_utf16(&units[..units.len() - 1]).expect("valid UTF-16")
+        };
+
+        let short = r"C:\Users\demo\cache";
+        let short_units: Vec<u16> = short.encode_utf16().collect();
+        assert_eq!(decode(encode_windows_wide_units(&short_units)), short);
+
+        let long_drive = format!(r"C:\Users\demo\{}\file.bin", "d00\\".repeat(70));
+        let long_drive_units: Vec<u16> = long_drive.encode_utf16().collect();
+        assert_eq!(
+            decode(encode_windows_wide_units(&long_drive_units)),
+            format!(r"\\?\{long_drive}")
+        );
+
+        let long_unc = format!(r"\\server\share\{}\file.bin", "d00\\".repeat(70));
+        let long_unc_units: Vec<u16> = long_unc.encode_utf16().collect();
+        assert_eq!(
+            decode(encode_windows_wide_units(&long_unc_units)),
+            format!(r"\\?\UNC\{}", &long_unc[2..])
+        );
+
+        let already_verbatim = format!(r"\\?\C:\Users\demo\{}", "d00\\".repeat(70));
+        let verbatim_units: Vec<u16> = already_verbatim.encode_utf16().collect();
+        assert_eq!(
+            decode(encode_windows_wide_units(&verbatim_units)),
+            already_verbatim
+        );
     }
 }

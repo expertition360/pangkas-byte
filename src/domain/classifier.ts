@@ -50,6 +50,8 @@ export interface ClassifyContext {
   nowEpochSecs: number
   staleSecs: number
   largeBytes: number
+  /** Optional process names currently running (for live owner-running veto). */
+  runningProcessNames?: ReadonlyArray<string> | undefined
 }
 
 const DAY_SECS = 86_400
@@ -118,7 +120,10 @@ interface CompiledRulePack {
   readonly categories: ReadonlyArray<{
     readonly category: Category
     readonly prefixes: ReadonlyArray<ReadonlyArray<string>>
+    readonly systemPrefixes: ReadonlyArray<ReadonlyArray<string>>
   }>
+  readonly tempCacheAbsoluteLower: ReadonlyArray<ReadonlyArray<string>>
+  readonly tempCacheHomeLower: ReadonlyArray<ReadonlyArray<string>>
   readonly protectedSystemLower: ReadonlyArray<ReadonlyArray<string>>
   readonly protectedSystemExact: ReadonlyArray<ReadonlyArray<string>>
   readonly protectedHomeLower: ReadonlyArray<ReadonlyArray<string>>
@@ -138,7 +143,16 @@ function compileRulePack(pack: RulePack): CompiledRulePack {
       prefixes: category.homeRelativePaths
         .map((rawPath) => segmentsOf(rawPath, true))
         .filter((prefix) => prefix.length > 0),
+      systemPrefixes: (category.systemAbsolutePaths ?? [])
+        .map((rawPath) => segmentsOf(rawPath, true))
+        .filter((prefix) => prefix.length > 0),
     })),
+    tempCacheAbsoluteLower: (pack.tempCacheAbsolute ?? [])
+      .map((zone) => segmentsOf(zone, true))
+      .filter((segments) => segments.length > 0),
+    tempCacheHomeLower: (pack.tempCacheHomeRelative ?? [])
+      .map((zone) => segmentsOf(zone, true))
+      .filter((segments) => segments.length > 0),
     protectedSystemLower: pack.protectedSystemAbsolute
       .map((zone) => segmentsOf(zone, true))
       .filter((segments) => segments.length > 0),
@@ -244,14 +258,50 @@ function containsCloudRun(
 
 function matchCategory(
   homeRelLowered: ReadonlyArray<string>,
+  systemSegmentsLowered: ReadonlyArray<string>,
   compiled: CompiledRulePack,
 ): Category | null {
   for (const entry of compiled.categories) {
     for (const prefix of entry.prefixes) {
       if (startsWithSegments(homeRelLowered, prefix)) return entry.category
     }
+    for (const prefix of entry.systemPrefixes) {
+      if (startsWithSegments(systemSegmentsLowered, prefix)) {
+        return entry.category
+      }
+    }
   }
   return null
+}
+
+function normalizeProcessName(name: string): string {
+  const lower = name.toLowerCase()
+  return lower.endsWith('.exe') ? lower.slice(0, -4) : lower
+}
+
+function runningCategoryOwners(
+  category: Category | null,
+  runningProcessNames: ReadonlyArray<string> | undefined,
+): string[] {
+  if (
+    category === null ||
+    category.ownerProcessNames.length === 0 ||
+    runningProcessNames === undefined ||
+    runningProcessNames.length === 0
+  ) {
+    return []
+  }
+  const running = new Set(runningProcessNames.map(normalizeProcessName))
+  const seen = new Set<string>()
+  const matched: string[] = []
+  for (const owner of category.ownerProcessNames) {
+    const normalized = normalizeProcessName(owner)
+    if (running.has(normalized) && !seen.has(normalized)) {
+      seen.add(normalized)
+      matched.push(owner)
+    }
+  }
+  return matched
 }
 
 interface ZoneCheckResult {
@@ -335,7 +385,15 @@ export function classifyItem(
     ? homeRel
     : homeRel.map((segment) => segment.toLowerCase())
 
-  const category = matchCategory(homeRelLowered, compiled)
+  const systemSegmentsLowered = systemComparableSegments(
+    absoluteSegmentsLower,
+    ctx.platform,
+  )
+  const category = matchCategory(
+    homeRelLowered,
+    systemSegmentsLowered,
+    compiled,
+  )
   const zones = checkZones(
     absoluteSegments,
     absoluteSegmentsLower,
@@ -356,9 +414,18 @@ export function classifyItem(
   // ---- location classification ----
   const cacheTempByCategory = category !== null && category.rating !== 'risky'
   const inUserContent = zones.inHomeProtectedZone
+  const inTempCacheZone =
+    !inUserContent &&
+    (compiled.tempCacheAbsoluteLower.some((zone) =>
+      startsWithSegments(systemSegmentsLowered, zone),
+    ) ||
+      (isUnderHome &&
+        compiled.tempCacheHomeLower.some((zone) =>
+          startsWithSegments(homeRelLowered, zone),
+        )))
   const locationClass: 'cacheTemp' | 'userContent' | 'other' = inUserContent
     ? 'userContent'
-    : cacheTempByCategory
+    : cacheTempByCategory || inTempCacheZone
       ? 'cacheTemp'
       : 'other'
 
@@ -455,7 +522,10 @@ export function classifyItem(
   if (zones.inHomeProtectedZone) vetoes.push('inside your personal folders')
   if (zones.inCloudSync)
     vetoes.push('inside a synced folder, so deletion spreads everywhere')
-  // Owner-running veto is enforced at batch time by the deletion layer.
+  const activeOwners = runningCategoryOwners(category, ctx.runningProcessNames)
+  if (activeOwners.length > 0) {
+    vetoes.push(`owning application is running: ${activeOwners.join(', ')}`)
+  }
 
   const flags: Flags = {
     large: input.logicalBytes >= ctx.largeBytes,

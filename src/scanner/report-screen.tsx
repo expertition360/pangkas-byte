@@ -1,7 +1,11 @@
 import { CheckCircle, WarningCircle } from '@phosphor-icons/react'
 import type { CleanupReceipt } from './cleanup-receipt'
 import { formatBytes } from './format-bytes'
-import { LoadingSpinner, type RefreshState } from './scanner-shared'
+import {
+  LoadingSpinner,
+  type RefreshMode,
+  type RefreshState,
+} from './scanner-shared'
 
 export function ReportScreen(props: {
   report: CleanupReceipt
@@ -9,6 +13,7 @@ export function ReportScreen(props: {
   onRestore: () => void
   onRetryFailed: () => void
   refreshState: RefreshState
+  refreshMode?: RefreshMode
   refreshError: string | null
   onRetryRefresh: () => void
   onViewResults: () => void
@@ -206,11 +211,17 @@ export function ReportScreen(props: {
             {props.refreshState === 'pending' && (
               <>
                 <LoadingSpinner size="sm" />
-                <span>Refreshing the full scan target in the background…</span>
+                <span>
+                  {props.refreshMode === 'incremental'
+                    ? 'Updating changed folders in the background…'
+                    : 'Refreshing the full scan target in the background…'}
+                </span>
               </>
             )}
             {props.refreshState === 'ready' &&
-              'Fresh full-target results are ready.'}
+              (props.refreshMode === 'incremental'
+                ? 'Refreshed results are ready.'
+                : 'Fresh full-target results are ready.')}
             {props.refreshState === 'partial' && props.refreshError}
             {props.refreshState === 'error' && props.refreshError}
           </div>

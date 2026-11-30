@@ -10,7 +10,11 @@ use std::fs;
 use std::path::Path;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
-pub struct OsFileDeleter;
+#[derive(Default)]
+pub struct OsFileDeleter {
+    #[cfg(not(target_os = "macos"))]
+    known_trash_ids: Option<HashSet<std::ffi::OsString>>,
+}
 
 impl FileDeleter for OsFileDeleter {
     fn prepare_trash(&mut self, item: &AuthorizedItem) -> Result<TrashPreparation, String> {
@@ -25,7 +29,7 @@ impl FileDeleter for OsFileDeleter {
     ) -> Result<TrashReceipt, MutationFailure> {
         #[cfg(not(target_os = "macos"))]
         {
-            trash_native_checked(item, preparation)
+            trash_native_checked(item, preparation, &mut self.known_trash_ids)
         }
         #[cfg(target_os = "macos")]
         {
@@ -211,6 +215,7 @@ fn prepare_native_trash(_path: &Path) -> Result<TrashPreparation, String> {
 fn trash_native_checked(
     item: &AuthorizedItem,
     preparation: &TrashPreparation,
+    known_trash_ids: &mut Option<HashSet<std::ffi::OsString>>,
 ) -> Result<TrashReceipt, MutationFailure> {
     if !matches!(preparation, TrashPreparation::OsLimited) {
         return Err(MutationFailure::unchanged(
@@ -218,28 +223,40 @@ fn trash_native_checked(
         ));
     }
 
-    let before =
-        trash::os_limited::list().map_err(|error| MutationFailure::unchanged(error.to_string()))?;
-    let before_ids: std::collections::HashSet<_> =
-        before.into_iter().map(|entry| entry.id).collect();
+    let before_ids = match known_trash_ids.take() {
+        Some(ids) => ids,
+        None => trash::os_limited::list()
+            .map_err(|error| MutationFailure::unchanged(error.to_string()))?
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect(),
+    };
     // Revalidate object identity immediately before calling trash::delete so
     // Trash enumeration does not widen the TOCTOU window.
-    current_metadata(item)?;
+    if let Err(err) = current_metadata(item) {
+        *known_trash_ids = Some(before_ids);
+        return Err(err);
+    }
     let path = &item.path;
     trash::delete(path).map_err(|error| MutationFailure::indeterminate(error.to_string()))?;
-    let candidates: Vec<_> = trash::os_limited::list()
-        .map_err(|error| MutationFailure::indeterminate(error.to_string()))?
-        .into_iter()
-        .filter(|entry| {
-            !before_ids.contains(&entry.id) && same_os_limited_path(&entry.original_path(), path)
-        })
-        .collect();
+    let after = trash::os_limited::list()
+        .map_err(|error| MutationFailure::indeterminate(error.to_string()))?;
+    let mut after_ids = HashSet::with_capacity(after.len());
+    let mut candidates = Vec::new();
+    for entry in after {
+        let is_new = !before_ids.contains(&entry.id);
+        after_ids.insert(entry.id.clone());
+        if is_new && same_os_limited_path(&entry.original_path(), path) {
+            candidates.push(entry);
+        }
+    }
     if candidates.len() != 1 {
         return Err(MutationFailure::indeterminate(format!(
             "Trash mutation succeeded but {} exact native receipts were found",
             candidates.len()
         )));
     }
+    *known_trash_ids = Some(after_ids);
     let moved = &candidates[0];
     Ok(TrashReceipt::OsLimited {
         id: encode_os_string(&moved.id),
@@ -580,7 +597,7 @@ mod macos_integration_tests {
             identity: read_metadata_identity(&path).expect("identity"),
             directory_complete: true,
         };
-        let mut deleter = OsFileDeleter;
+        let mut deleter = OsFileDeleter::default();
         let preparation = deleter.prepare_trash(&item).expect("prepare");
         let receipt = deleter.trash(&item, &preparation).expect("trash");
         assert!(!path.exists());
