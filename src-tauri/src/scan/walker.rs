@@ -186,8 +186,136 @@ mod directory_reader {
     }
 }
 
+#[cfg(any(windows, test))]
+mod windows_bulk_format {
+    use std::io;
+
+    pub(crate) const WINDOWS_TICKS_PER_SEC: i64 = 10_000_000;
+    pub(crate) const WINDOWS_TO_UNIX_EPOCH_SECS: i64 = 11_644_473_600;
+    pub(crate) const FILE_ATTRIBUTE_DIRECTORY_FLAG: u32 = 0x10;
+    pub(crate) const FILE_ATTRIBUTE_REPARSE_POINT_FLAG: u32 = 0x400;
+
+    /// Exact 88-byte fixed prefix of Win32 `FILE_ID_EXTD_DIR_INFO` before its
+    /// variable-length `FileName: [u16; 1]` trailing array.
+    ///
+    /// Reading this header instead of the full `FILE_ID_EXTD_DIR_INFO` struct
+    /// (96 bytes due to trailing alignment padding) avoids an out-of-bounds
+    /// read when the final entry in a 64 KiB bulk buffer has a 1-3 character
+    /// name packed flush against the buffer end.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct WindowsBulkDirHeader {
+        pub next_entry_offset: u32,
+        pub file_index: u32,
+        pub creation_time: i64,
+        pub last_access_time: i64,
+        pub last_write_time: i64,
+        pub change_time: i64,
+        pub end_of_file: i64,
+        pub allocation_size: i64,
+        pub file_attributes: u32,
+        pub file_name_length: u32,
+        pub ea_size: u32,
+        pub reparse_point_tag: u32,
+        pub file_id: [u8; 16],
+    }
+
+    const _: () = assert!(std::mem::size_of::<WindowsBulkDirHeader>() == 88);
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct ParsedWindowsBulkEntry {
+        pub wide_name: Vec<u16>,
+        pub creation_time: i64,
+        pub last_access_time: i64,
+        pub last_write_time: i64,
+        pub end_of_file: i64,
+        pub allocation_size: i64,
+        pub file_attributes: u32,
+        pub file_id: [u8; 16],
+    }
+
+    impl ParsedWindowsBulkEntry {
+        pub(crate) fn is_reparse_point(&self) -> bool {
+            (self.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT_FLAG) != 0
+        }
+
+        pub(crate) fn is_directory(&self) -> bool {
+            (self.file_attributes & FILE_ATTRIBUTE_DIRECTORY_FLAG) != 0
+        }
+    }
+
+    pub(crate) fn parse_windows_bulk_records(
+        bytes: &[u8],
+        mut on_entry: impl FnMut(ParsedWindowsBulkEntry) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut offset = 0_usize;
+        let header_size = std::mem::size_of::<WindowsBulkDirHeader>();
+        loop {
+            let header_end = offset
+                .checked_add(header_size)
+                .ok_or_else(|| io::Error::other("Windows bulk header offset overflow"))?;
+            if header_end > bytes.len() {
+                return Err(io::Error::other("truncated Windows bulk directory entry"));
+            }
+            let header = unsafe {
+                // SAFETY: `offset..header_end` is strictly within `bytes` and
+                // `WindowsBulkDirHeader` is a plain-old-data `#[repr(C)]`
+                // layout of primitive integers and a byte array.
+                std::ptr::read_unaligned(bytes.as_ptr().add(offset).cast::<WindowsBulkDirHeader>())
+            };
+            let name_bytes = header.file_name_length as usize;
+            let name_start = header_end;
+            let name_end = name_start
+                .checked_add(name_bytes)
+                .ok_or_else(|| io::Error::other("Windows bulk filename overflow"))?;
+            if name_end > bytes.len() || !name_bytes.is_multiple_of(2) {
+                return Err(io::Error::other("invalid Windows bulk filename length"));
+            }
+            let u16_count = name_bytes / 2;
+            let mut wide_name = Vec::with_capacity(u16_count);
+            let (chunks, _) = bytes[name_start..name_end].as_chunks::<2>();
+            for &chunk in chunks {
+                wide_name.push(u16::from_le_bytes(chunk));
+            }
+            let is_dot = wide_name.as_slice() == [b'.' as u16]
+                || wide_name.as_slice() == [b'.' as u16, b'.' as u16];
+            if !is_dot && !wide_name.is_empty() {
+                on_entry(ParsedWindowsBulkEntry {
+                    wide_name,
+                    creation_time: header.creation_time,
+                    last_access_time: header.last_access_time,
+                    last_write_time: header.last_write_time,
+                    end_of_file: header.end_of_file,
+                    allocation_size: header.allocation_size,
+                    file_attributes: header.file_attributes,
+                    file_id: header.file_id,
+                })?;
+            }
+            if header.next_entry_offset == 0 {
+                break;
+            }
+            let next_offset = offset
+                .checked_add(header.next_entry_offset as usize)
+                .ok_or_else(|| io::Error::other("Windows bulk next offset overflow"))?;
+            if next_offset < name_end || next_offset >= bytes.len() {
+                return Err(io::Error::other("invalid Windows bulk next entry offset"));
+            }
+            offset = next_offset;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn filetime_to_unix_epoch(filetime: i64) -> i64 {
+        ((filetime / WINDOWS_TICKS_PER_SEC) - WINDOWS_TO_UNIX_EPOCH_SECS).max(0)
+    }
+}
+
 #[cfg(windows)]
 mod directory_reader {
+    use super::windows_bulk_format::{
+        filetime_to_unix_epoch, parse_windows_bulk_records, WindowsBulkDirHeader,
+        FILE_ATTRIBUTE_DIRECTORY_FLAG, FILE_ATTRIBUTE_REPARSE_POINT_FLAG,
+    };
     use super::*;
     use std::cell::RefCell;
     use std::ffi::OsString;
@@ -200,10 +328,53 @@ mod directory_reader {
         FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
 
+    const _: () = {
+        assert!(
+            std::mem::size_of::<WindowsBulkDirHeader>()
+                == std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileName)
+        );
+        assert!(
+            std::mem::offset_of!(WindowsBulkDirHeader, next_entry_offset)
+                == std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, NextEntryOffset)
+        );
+        assert!(
+            std::mem::offset_of!(WindowsBulkDirHeader, creation_time)
+                == std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, CreationTime)
+        );
+        assert!(
+            std::mem::offset_of!(WindowsBulkDirHeader, last_access_time)
+                == std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, LastAccessTime)
+        );
+        assert!(
+            std::mem::offset_of!(WindowsBulkDirHeader, last_write_time)
+                == std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, LastWriteTime)
+        );
+        assert!(
+            std::mem::offset_of!(WindowsBulkDirHeader, end_of_file)
+                == std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, EndOfFile)
+        );
+        assert!(
+            std::mem::offset_of!(WindowsBulkDirHeader, allocation_size)
+                == std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, AllocationSize)
+        );
+        assert!(
+            std::mem::offset_of!(WindowsBulkDirHeader, file_attributes)
+                == std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileAttributes)
+        );
+        assert!(
+            std::mem::offset_of!(WindowsBulkDirHeader, file_name_length)
+                == std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileNameLength)
+        );
+        assert!(
+            std::mem::offset_of!(WindowsBulkDirHeader, file_id)
+                == std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileId)
+        );
+        assert!(FILE_ATTRIBUTE_DIRECTORY_FLAG == FILE_ATTRIBUTE_DIRECTORY);
+        assert!(FILE_ATTRIBUTE_REPARSE_POINT_FLAG == FILE_ATTRIBUTE_REPARSE_POINT);
+    };
+
     const BULK_BUFFER_WORDS: usize = (64 * 1024) / std::mem::size_of::<u64>();
     const ERROR_NO_MORE_FILES: i32 = 18;
-    const WINDOWS_TICKS_PER_SEC: i64 = 10_000_000;
-    const WINDOWS_TO_UNIX_EPOCH_SECS: i64 = 11_644_473_600;
 
     thread_local! {
         static WINDOWS_BULK_SCRATCH: RefCell<Vec<u64>> =
@@ -451,88 +622,50 @@ mod directory_reader {
         bytes: &[u8],
         out: &mut VecDeque<DirectoryObservation>,
     ) -> io::Result<()> {
-        let mut offset = 0_usize;
-        let header_size = std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileName);
-        loop {
-            if offset + header_size > bytes.len() {
-                return Err(io::Error::other("truncated Windows bulk directory entry"));
-            }
-            let entry = unsafe {
-                std::ptr::read_unaligned(bytes.as_ptr().add(offset).cast::<FILE_ID_EXTD_DIR_INFO>())
-            };
-            let name_bytes = entry.FileNameLength as usize;
-            let name_start = offset + header_size;
-            let name_end = name_start
-                .checked_add(name_bytes)
-                .ok_or_else(|| io::Error::other("Windows bulk filename overflow"))?;
-            if name_end > bytes.len() || !name_bytes.is_multiple_of(2) {
-                return Err(io::Error::other("invalid Windows bulk filename length"));
-            }
-            let u16_count = name_bytes / 2;
-            let mut wide_name = Vec::with_capacity(u16_count);
-            for chunk in bytes[name_start..name_end].chunks_exact(2) {
-                wide_name.push(u16::from_le_bytes([chunk[0], chunk[1]]));
-            }
-            let is_dot = wide_name.as_slice() == [b'.' as u16]
-                || wide_name.as_slice() == [b'.' as u16, b'.' as u16];
-            if !is_dot && !wide_name.is_empty() {
-                let path = parent.join(OsString::from_wide(&wide_name));
-                if entry.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                    // Fall back to symlink_metadata for reparse points so
-                    // junctions, symlinks, and cloud tags match authority.rs.
-                    match read_file_info(&path) {
-                        Ok(info) => out.push_back(DirectoryObservation::Entry(info)),
-                        Err(error) => out.push_back(DirectoryObservation::Error { path, error }),
-                    }
-                } else {
-                    let is_dir = (entry.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-                    let logical_bytes = u64::try_from(entry.EndOfFile).unwrap_or(0);
-                    let allocated_bytes = Some(u64::try_from(entry.AllocationSize).unwrap_or(0));
-                    let modified_epoch = filetime_to_unix_epoch(entry.LastWriteTime);
-                    let accessed_epoch = Some(filetime_to_unix_epoch(entry.LastAccessTime));
-                    let kind = if is_dir {
-                        MetadataKind::Dir
-                    } else {
-                        MetadataKind::File
-                    };
-                    out.push_back(DirectoryObservation::Entry(FileInfo {
-                        path,
-                        logical_bytes,
-                        allocated_bytes,
-                        modified_epoch,
-                        accessed_epoch,
-                        is_symlink: false,
-                        is_dir,
-                        hardlink_count: None,
-                        object_identity: None,
-                        metadata_identity: MetadataIdentity {
-                            kind,
-                            metadata_bytes: logical_bytes,
-                            modified: (entry.LastWriteTime, 0),
-                            changed_or_created: (
-                                entry.CreationTime,
-                                i64::from(entry.FileAttributes),
-                            ),
-                            object: Some(ObjectIdentity::Windows {
-                                volume_serial,
-                                file_id: entry.FileId.Identifier,
-                            }),
-                        },
-                    }));
+        parse_windows_bulk_records(bytes, |entry| {
+            let path = parent.join(OsString::from_wide(&entry.wide_name));
+            if entry.is_reparse_point() {
+                // Fall back to symlink_metadata for reparse points so
+                // junctions, symlinks, and cloud tags match authority.rs.
+                match read_file_info(&path) {
+                    Ok(info) => out.push_back(DirectoryObservation::Entry(info)),
+                    Err(error) => out.push_back(DirectoryObservation::Error { path, error }),
                 }
+                return Ok(());
             }
-            if entry.NextEntryOffset == 0 {
-                break;
-            }
-            offset = offset
-                .checked_add(entry.NextEntryOffset as usize)
-                .ok_or_else(|| io::Error::other("Windows bulk next offset overflow"))?;
-        }
-        Ok(())
-    }
-
-    fn filetime_to_unix_epoch(filetime: i64) -> i64 {
-        ((filetime / WINDOWS_TICKS_PER_SEC) - WINDOWS_TO_UNIX_EPOCH_SECS).max(0)
+            let is_dir = entry.is_directory();
+            let logical_bytes = u64::try_from(entry.end_of_file).unwrap_or(0);
+            let allocated_bytes = Some(u64::try_from(entry.allocation_size).unwrap_or(0));
+            let modified_epoch = filetime_to_unix_epoch(entry.last_write_time);
+            let accessed_epoch = Some(filetime_to_unix_epoch(entry.last_access_time));
+            let kind = if is_dir {
+                MetadataKind::Dir
+            } else {
+                MetadataKind::File
+            };
+            out.push_back(DirectoryObservation::Entry(FileInfo {
+                path,
+                logical_bytes,
+                allocated_bytes,
+                modified_epoch,
+                accessed_epoch,
+                is_symlink: false,
+                is_dir,
+                hardlink_count: None,
+                object_identity: None,
+                metadata_identity: MetadataIdentity {
+                    kind,
+                    metadata_bytes: logical_bytes,
+                    modified: (entry.last_write_time, 0),
+                    changed_or_created: (entry.creation_time, i64::from(entry.file_attributes)),
+                    object: Some(ObjectIdentity::Windows {
+                        volume_serial,
+                        file_id: entry.file_id,
+                    }),
+                },
+            }));
+            Ok(())
+        })
     }
 }
 
@@ -1121,6 +1254,178 @@ mod macos_bulk_tests {
             checked += 1;
         }
         assert!(checked > 0, "expected readable root entries on macOS");
+    }
+}
+
+#[cfg(test)]
+mod windows_bulk_format_tests {
+    use super::windows_bulk_format::{
+        filetime_to_unix_epoch, parse_windows_bulk_records, ParsedWindowsBulkEntry,
+        WindowsBulkDirHeader, FILE_ATTRIBUTE_DIRECTORY_FLAG, FILE_ATTRIBUTE_REPARSE_POINT_FLAG,
+        WINDOWS_TICKS_PER_SEC, WINDOWS_TO_UNIX_EPOCH_SECS,
+    };
+
+    fn append_entry(
+        buf: &mut Vec<u8>,
+        name: &str,
+        file_attributes: u32,
+        end_of_file: i64,
+        allocation_size: i64,
+        file_id: [u8; 16],
+        is_last: bool,
+    ) {
+        let wide: Vec<u16> = name.encode_utf16().collect();
+        let name_bytes = wide.len() * 2;
+        let record_len = std::mem::size_of::<WindowsBulkDirHeader>() + name_bytes;
+        let aligned_len = if is_last {
+            // Win32 does not require trailing 8-byte alignment padding on the
+            // final record in the buffer.
+            record_len
+        } else {
+            (record_len + 7) & !7
+        };
+        let header = WindowsBulkDirHeader {
+            next_entry_offset: if is_last { 0 } else { aligned_len as u32 },
+            file_index: 0,
+            creation_time: (WINDOWS_TO_UNIX_EPOCH_SECS + 1_700_000_000) * WINDOWS_TICKS_PER_SEC,
+            last_access_time: (WINDOWS_TO_UNIX_EPOCH_SECS + 1_700_000_100) * WINDOWS_TICKS_PER_SEC,
+            last_write_time: (WINDOWS_TO_UNIX_EPOCH_SECS + 1_700_000_200) * WINDOWS_TICKS_PER_SEC,
+            change_time: (WINDOWS_TO_UNIX_EPOCH_SECS + 1_700_000_200) * WINDOWS_TICKS_PER_SEC,
+            end_of_file,
+            allocation_size,
+            file_attributes,
+            file_name_length: name_bytes as u32,
+            ea_size: 0,
+            reparse_point_tag: 0,
+            file_id,
+        };
+        let header_bytes: [u8; 88] = unsafe { std::mem::transmute(header) };
+        buf.extend_from_slice(&header_bytes);
+        for unit in wide {
+            buf.extend_from_slice(&unit.to_le_bytes());
+        }
+        buf.resize(buf.len() + (aligned_len - record_len), 0);
+    }
+
+    #[test]
+    fn parses_short_final_entry_packed_flush_against_buffer_end_without_overread() {
+        // 1-, 2-, and 3-char UTF-16 names produce 90-, 92-, and 94-byte final
+        // records — strictly smaller than sizeof(FILE_ID_EXTD_DIR_INFO) == 96.
+        for name in ["a", "ab", "abc"] {
+            let mut buf = Vec::new();
+            append_entry(&mut buf, name, 0x20, 42, 4096, [9_u8; 16], true);
+            assert!(buf.len() < 96, "buffer must stay below 96 bytes for {name}");
+
+            let mut parsed: Vec<ParsedWindowsBulkEntry> = Vec::new();
+            parse_windows_bulk_records(&buf, |entry| {
+                parsed.push(entry);
+                Ok(())
+            })
+            .expect("flush short final entry should parse without overread");
+
+            assert_eq!(parsed.len(), 1);
+            assert_eq!(parsed[0].wide_name, name.encode_utf16().collect::<Vec<_>>());
+            assert_eq!(parsed[0].end_of_file, 42);
+            assert_eq!(parsed[0].allocation_size, 4096);
+            assert_eq!(parsed[0].file_id, [9_u8; 16]);
+            assert!(!parsed[0].is_directory());
+            assert!(!parsed[0].is_reparse_point());
+        }
+    }
+
+    #[test]
+    fn parses_chained_entries_skips_dots_and_flags_dirs_and_reparse_points() {
+        let mut buf = Vec::new();
+        append_entry(
+            &mut buf,
+            ".",
+            FILE_ATTRIBUTE_DIRECTORY_FLAG,
+            0,
+            0,
+            [1; 16],
+            false,
+        );
+        append_entry(
+            &mut buf,
+            "..",
+            FILE_ATTRIBUTE_DIRECTORY_FLAG,
+            0,
+            0,
+            [2; 16],
+            false,
+        );
+        append_entry(
+            &mut buf,
+            "cache",
+            FILE_ATTRIBUTE_DIRECTORY_FLAG,
+            0,
+            0,
+            [3; 16],
+            false,
+        );
+        append_entry(
+            &mut buf,
+            "junction",
+            FILE_ATTRIBUTE_DIRECTORY_FLAG | FILE_ATTRIBUTE_REPARSE_POINT_FLAG,
+            0,
+            0,
+            [4; 16],
+            false,
+        );
+        append_entry(&mut buf, "x", 0x20, 128, 4096, [5; 16], true);
+
+        let mut parsed = Vec::new();
+        parse_windows_bulk_records(&buf, |entry| {
+            parsed.push(entry);
+            Ok(())
+        })
+        .expect("chained entries should parse");
+
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(
+            parsed[0].wide_name,
+            "cache".encode_utf16().collect::<Vec<_>>()
+        );
+        assert!(parsed[0].is_directory());
+        assert!(!parsed[0].is_reparse_point());
+
+        assert_eq!(
+            parsed[1].wide_name,
+            "junction".encode_utf16().collect::<Vec<_>>()
+        );
+        assert!(parsed[1].is_directory());
+        assert!(parsed[1].is_reparse_point());
+
+        assert_eq!(parsed[2].wide_name, "x".encode_utf16().collect::<Vec<_>>());
+        assert_eq!(parsed[2].end_of_file, 128);
+        assert_eq!(
+            filetime_to_unix_epoch(parsed[2].last_write_time),
+            1_700_000_200
+        );
+        assert_eq!(filetime_to_unix_epoch(0), 0);
+    }
+
+    #[test]
+    fn rejects_truncated_headers_odd_filename_lengths_and_bad_next_offsets() {
+        assert!(parse_windows_bulk_records(&[0_u8; 87], |_| Ok(())).is_err());
+
+        // Odd FileNameLength (3 bytes) must be rejected.
+        let mut bad_name = vec![0_u8; 92];
+        bad_name[60..64].copy_from_slice(&3_u32.to_le_bytes());
+        assert!(parse_windows_bulk_records(&bad_name, |_| Ok(())).is_err());
+
+        // Overlapping / backward-like NextEntryOffset smaller than record end.
+        let mut bad_next = Vec::new();
+        append_entry(&mut bad_next, "alpha", 0x20, 1, 1, [0; 16], false);
+        append_entry(&mut bad_next, "beta", 0x20, 1, 1, [0; 16], true);
+        bad_next[0..4].copy_from_slice(&16_u32.to_le_bytes());
+        assert!(parse_windows_bulk_records(&bad_next, |_| Ok(())).is_err());
+
+        // NextEntryOffset pointing past buffer end.
+        let mut oob_next = Vec::new();
+        append_entry(&mut oob_next, "alpha", 0x20, 1, 1, [0; 16], true);
+        oob_next[0..4].copy_from_slice(&4096_u32.to_le_bytes());
+        assert!(parse_windows_bulk_records(&oob_next, |_| Ok(())).is_err());
     }
 }
 

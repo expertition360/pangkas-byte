@@ -771,7 +771,9 @@ pub(crate) fn with_prepared_directory_entry(
     let name = entry_name_cow(path);
     let path_text = path.to_string_lossy();
     let classification = match dir_class_ctx {
-        Some(dir_ctx) => classifier.classify_directory_index(dir_ctx, node.logical_bytes),
+        Some(dir_ctx) => {
+            classifier.classify_directory_index(dir_ctx, name.as_ref(), node.logical_bytes)
+        }
         None => classifier.classify_index(path_text.as_ref(), node.logical_bytes, None, true),
     };
     let identity_columns = identity_columns(identity);
@@ -927,7 +929,7 @@ fn build_owned_directory_entry(
     let name = entry_name_cow(path).into_owned();
     let path_text = path.to_string_lossy().into_owned();
     let classification = match dir_class_ctx {
-        Some(dir_ctx) => classifier.classify_directory_index(dir_ctx, node.logical_bytes),
+        Some(dir_ctx) => classifier.classify_directory_index(dir_ctx, &name, node.logical_bytes),
         None => classifier.classify_index(&path_text, node.logical_bytes, None, true),
     };
     let identity_columns = identity_columns(identity);

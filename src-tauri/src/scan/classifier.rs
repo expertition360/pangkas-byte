@@ -817,23 +817,23 @@ impl Classifier {
                 .protected_home_paths
                 .iter()
                 .any(|zone| is_strict_segment_prefix(home_relative, zone));
-        let needs_category = category_index.is_none()
-            && ((is_under_home
-                && self.category_paths.iter().any(|paths| {
-                    paths
-                        .iter()
-                        .any(|prefix| is_strict_segment_prefix(home_relative_lowered, prefix))
-                }))
-                || self.category_system_paths.iter().any(|paths| {
-                    paths
-                        .iter()
-                        .any(|prefix| is_strict_segment_prefix(system_segments_lowered, prefix))
-                })
-                || self.category_override_paths.iter().any(|paths| {
-                    paths
-                        .iter()
-                        .any(|prefix| is_strict_segment_prefix(absolute_segments_lowered, prefix))
-                }));
+        // `match_category_index` picks the earliest matching category in
+        // declaration order, so a descendant can still override the current
+        // category if a higher-priority category (lower index) sits beneath it
+        // (for example, an env override nested inside a lower-priority folder).
+        let higher_priority_limit = category_index.unwrap_or(self.pack.categories.len());
+        let needs_category = (0..higher_priority_limit).any(|idx| {
+            (is_under_home
+                && self.category_paths[idx]
+                    .iter()
+                    .any(|prefix| is_strict_segment_prefix(home_relative_lowered, prefix)))
+                || self.category_system_paths[idx]
+                    .iter()
+                    .any(|prefix| is_strict_segment_prefix(system_segments_lowered, prefix))
+                || self.category_override_paths[idx]
+                    .iter()
+                    .any(|prefix| is_strict_segment_prefix(absolute_segments_lowered, prefix))
+        });
         let needs_temp_cache = !in_temp_cache_zone
             && !zones.in_home_protected_zone
             && (self
@@ -899,6 +899,7 @@ impl Classifier {
     pub(crate) fn classify_directory_index(
         &self,
         dir_ctx: &DirClassContext,
+        dir_name: &str,
         logical_bytes: u64,
     ) -> ClassificationIndex {
         self.score_from_resolved(
@@ -910,7 +911,7 @@ impl Classifier {
             },
             dir_ctx.in_temp_cache_zone,
             dir_ctx.has_parent_traversal,
-            "",
+            dir_name,
             logical_bytes,
             None,
             true,
@@ -1994,7 +1995,7 @@ mod tests {
                     }
                     let current_ctx = ctx.expect("ctx");
                     assert_eq!(
-                        cls.classify_directory_index(&current_ctx, 500 * LARGE),
+                        cls.classify_directory_index(&current_ctx, part, 500 * LARGE),
                         cls.classify_index(&current, 500 * LARGE, None, true),
                         "dir mismatch on {platform} at {current}"
                     );
@@ -2132,5 +2133,170 @@ mod tests {
             Some(NOW as i64 - 3_600),
             false,
         );
+    }
+
+    #[test]
+    fn nested_higher_priority_override_inside_lower_priority_category_matches_full_receipt() {
+        // `gradle-cache` is caution (review); `npm-cache` has earlier priority (index 0, safe).
+        // Inheriting through `~/.gradle/caches` into an overridden npm cache must re-evaluate.
+        let runtime = RuntimeClassifierConfig {
+            category_absolute_overrides: vec![(
+                "npm-cache".to_owned(),
+                "/Users/ada/.gradle/caches/nested-npm".to_owned(),
+            )],
+            extra_temp_cache_absolute: Vec::new(),
+            running_owners: Vec::new(),
+        };
+        let cls = Classifier::with_runtime_config(
+            "/Users/ada",
+            "darwin",
+            NOW,
+            90 * DAY as u64,
+            LARGE,
+            &runtime,
+        );
+
+        let mut ctx = cls.dir_context("/Users");
+        for (path, name) in [
+            ("/Users/ada", "ada"),
+            ("/Users/ada/.gradle", ".gradle"),
+            ("/Users/ada/.gradle/caches", "caches"),
+            ("/Users/ada/.gradle/caches/nested-npm", "nested-npm"),
+            ("/Users/ada/.gradle/caches/nested-npm/sub", "sub"),
+        ] {
+            ctx = cls.child_dir_context(&ctx, path, name);
+            assert_eq!(
+                cls.classify_directory_index(&ctx, name, 4096),
+                cls.classify_index(path, 4096, None, true),
+                "directory parity mismatch at {path}"
+            );
+        }
+
+        let file = "/Users/ada/.gradle/caches/nested-npm/sub/pkg.tgz";
+        let fast = cls.classify_index_in_dir(&ctx, file, "pkg.tgz", 4096, Some(NOW as i64));
+        let full = cls.classify_index(file, 4096, Some(NOW as i64), false);
+        let receipt = cls.classify(file, 4096, Some(NOW as i64), false);
+        assert_eq!(fast, full);
+        assert!(fast.verdict_safe);
+        assert_eq!(receipt.verdict, "safe");
+        assert_eq!(
+            receipt.category.as_ref().map(|c| c.id.as_str()),
+            Some("npm-cache")
+        );
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+        #[test]
+        fn proptest_dir_class_context_always_matches_full_classification(
+            platform_idx in 0_usize..3,
+            segments in proptest::collection::vec(
+                proptest::sample::select(vec![
+                    "Users",
+                    "ada",
+                    "Documents",
+                    "Library",
+                    "Caches",
+                    "CloudStorage",
+                    "OneDrive",
+                    "OneDrive - Acme",
+                    "Dropbox (Work)",
+                    "Google",
+                    "Chrome",
+                    ".gradle",
+                    "caches",
+                    ".npm",
+                    "nested-npm",
+                    "tmp",
+                    "var",
+                    "crash",
+                    "custom-temp",
+                    "work",
+                    "build.tmp",
+                ]),
+                1..=7
+            ),
+            file_name in proptest::sample::select(vec![
+                "data.bin",
+                "debug.log",
+                "scratch.tmp",
+                "archive.old",
+                "OneDrive",
+                "CloudStorage",
+                "index.json",
+            ]),
+            bytes in proptest::sample::select(vec![0_u64, 512, LARGE / 2, LARGE, LARGE * 2]),
+            age_days in proptest::sample::select(vec![0_i64, 15, 30, 95]),
+            chrome_running in proptest::bool::ANY,
+        ) {
+            let (platform, home, sep, prefix) = match platform_idx {
+                0 => ("darwin", "/Users/ada", '/', ""),
+                1 => ("linux", "/Users/ada", '/', ""),
+                _ => ("win32", "C:\\Users\\ada", '\\', "C:"),
+            };
+            let runtime = RuntimeClassifierConfig {
+                category_absolute_overrides: vec![
+                    (
+                        "npm-cache".to_owned(),
+                        format!("{home}{sep}.gradle{sep}caches{sep}nested-npm"),
+                    ),
+                    (
+                        "gradle-cache".to_owned(),
+                        format!("{home}{sep}work{sep}.gradle"),
+                    ),
+                ],
+                extra_temp_cache_absolute: vec![format!("{home}{sep}custom-temp")],
+                running_owners: if chrome_running {
+                    vec!["Google Chrome".to_owned(), "chrome.exe".to_owned()]
+                } else {
+                    Vec::new()
+                },
+            };
+            let cls = Classifier::with_runtime_config(
+                home,
+                platform,
+                NOW,
+                90 * DAY as u64,
+                LARGE,
+                &runtime,
+            );
+
+            let mut current = if prefix.is_empty() {
+                format!("/{}", segments[0])
+            } else {
+                format!("{prefix}\\{}", segments[0])
+            };
+            let mut ctx = cls.dir_context(&current);
+            proptest::prop_assert_eq!(
+                cls.classify_directory_index(&ctx, segments[0], bytes),
+                cls.classify_index(&current, bytes, None, true),
+                "root dir parity failed on {} at {}",
+                platform,
+                current
+            );
+            for part in &segments[1..] {
+                current.push(sep);
+                current.push_str(part);
+                ctx = cls.child_dir_context(&ctx, &current, part);
+                proptest::prop_assert_eq!(
+                    cls.classify_directory_index(&ctx, part, bytes),
+                    cls.classify_index(&current, bytes, None, true),
+                    "dir parity failed on {} at {}",
+                    platform,
+                    current
+                );
+            }
+            let full_file = format!("{current}{sep}{file_name}");
+            let mtime = Some(NOW as i64 - age_days * DAY);
+            let fast_file = cls.classify_index_in_dir(&ctx, &full_file, file_name, bytes, mtime);
+            let oracle_file = cls.classify_index(&full_file, bytes, mtime, false);
+            proptest::prop_assert_eq!(
+                fast_file,
+                oracle_file,
+                "file parity failed on {} at {}",
+                platform,
+                full_file
+            );
+        }
     }
 }

@@ -37,12 +37,26 @@ const MAX_IPC_PRESERVE_PREFIXES: usize = 256;
 const MAX_IPC_PATHS: usize = 10_000;
 const MAX_IPC_EXPANDED_PATHS: usize = 4_096;
 
+#[derive(Debug, Default, PartialEq, Eq)]
+enum PendingRefreshState {
+    /// Store matches disk; no mutations have occurred since the last full scan
+    /// or completed incremental refresh.
+    #[default]
+    Clean,
+    /// Bounded, confirmed mutated paths eligible for incremental refresh.
+    Paths(Vec<PathBuf>),
+    /// Store is dirty in a way that requires a full rescan (overflowed > 256
+    /// paths, partial failure, incomplete batch, or declined incremental
+    /// refresh). Sticky until a full scan completes cleanly.
+    NeedsFullRescan,
+}
+
 #[derive(Default)]
 struct ScanState {
     active: Option<Arc<AtomicBool>>,
     latest: Option<StoredScan>,
     authority: Option<ScanAuthorization>,
-    pending_refresh_paths: Option<Vec<PathBuf>>,
+    pending_refresh: PendingRefreshState,
 }
 
 #[derive(Clone)]
@@ -100,7 +114,7 @@ impl ScanRegistry {
             previous_session.pool.close();
         }
         guard.authority = None;
-        guard.pending_refresh_paths = None;
+        guard.pending_refresh = PendingRefreshState::Clean;
         flag
     }
 
@@ -217,29 +231,66 @@ impl ScanRegistry {
 
     pub fn record_changed_paths(&self, paths: Vec<PathBuf>) {
         let mut guard = self.lock_state();
-        if guard.latest.is_none() || paths.is_empty() {
-            guard.pending_refresh_paths = None;
+        if guard.latest.is_none() {
+            guard.pending_refresh = PendingRefreshState::Clean;
             return;
         }
-        match guard.pending_refresh_paths.as_mut() {
-            Some(existing) => {
+        if paths.is_empty() || paths.len() > crate::scan::refresh::MAX_INCREMENTAL_REFRESH_PATHS {
+            guard.pending_refresh = PendingRefreshState::NeedsFullRescan;
+            return;
+        }
+        match &mut guard.pending_refresh {
+            PendingRefreshState::Clean => {
+                guard.pending_refresh = PendingRefreshState::Paths(paths);
+            }
+            PendingRefreshState::Paths(existing) => {
                 if existing.len().saturating_add(paths.len())
                     > crate::scan::refresh::MAX_INCREMENTAL_REFRESH_PATHS
                 {
-                    guard.pending_refresh_paths = None;
+                    guard.pending_refresh = PendingRefreshState::NeedsFullRescan;
                 } else {
                     existing.extend(paths);
                 }
             }
-            None => {
-                guard.pending_refresh_paths = Some(paths);
+            PendingRefreshState::NeedsFullRescan => {
+                // Sticky taint: once a prior mutation requires a full rescan,
+                // a later small mutation (such as Restore) must never clear it.
             }
         }
     }
 
     pub fn clear_changed_paths(&self) {
         let mut guard = self.lock_state();
-        guard.pending_refresh_paths = None;
+        guard.pending_refresh = if guard.latest.is_some() {
+            PendingRefreshState::NeedsFullRescan
+        } else {
+            PendingRefreshState::Clean
+        };
+    }
+
+    fn take_pending_refresh_target(&self) -> Option<(PathBuf, Vec<PathBuf>, String)> {
+        let mut guard = self.lock_state();
+        if guard.active.is_some() {
+            return None;
+        }
+        let changed_paths = match std::mem::replace(
+            &mut guard.pending_refresh,
+            PendingRefreshState::NeedsFullRescan,
+        ) {
+            PendingRefreshState::Paths(paths) => paths,
+            PendingRefreshState::Clean => {
+                guard.pending_refresh = PendingRefreshState::Clean;
+                return None;
+            }
+            PendingRefreshState::NeedsFullRescan => return None,
+        };
+        let Some(previous) = guard.latest.take() else {
+            guard.pending_refresh = PendingRefreshState::Clean;
+            return None;
+        };
+        previous.pool.close();
+        guard.authority = None;
+        Some((previous.store_path, changed_paths, previous.scan_id))
     }
 
     #[cfg(test)]
@@ -286,10 +337,10 @@ fn finish_registered_scan_with_session<T>(
         if ok {
             guard.latest = session;
             guard.authority = authority;
-            guard.pending_refresh_paths = None;
+            guard.pending_refresh = PendingRefreshState::Clean;
         } else {
             guard.latest = None;
-            guard.pending_refresh_paths = None;
+            guard.pending_refresh = PendingRefreshState::Clean;
         }
         guard.active = None;
         ok
@@ -703,20 +754,10 @@ pub async fn refresh_scan_subtrees(
     tauri::async_runtime::spawn_blocking(move || {
         let registry = app.state::<ScanRegistry>();
         let _operation = registry.acquire_operation()?;
-        let (store_path, changed_paths, previous_scan_id) = {
-            let mut guard = registry.lock_state();
-            if guard.active.is_some() {
-                return Ok(None);
-            }
-            let Some(changed_paths) = guard.pending_refresh_paths.take() else {
-                return Ok(None);
-            };
-            let Some(previous) = guard.latest.take() else {
-                return Ok(None);
-            };
-            previous.pool.close();
-            guard.authority = None;
-            (previous.store_path, changed_paths, previous.scan_id)
+        let Some((store_path, changed_paths, previous_scan_id)) =
+            registry.take_pending_refresh_target()
+        else {
+            return Ok(None);
         };
 
         let runtime_classifier = RuntimeClassifierConfig::detect_host();
@@ -735,7 +776,7 @@ pub async fn refresh_scan_subtrees(
                     let mut guard = registry.lock_state();
                     guard.latest = Some(session);
                     guard.authority = Some(authority);
-                    guard.pending_refresh_paths = None;
+                    guard.pending_refresh = PendingRefreshState::Clean;
                 }
                 let _ = app.emit("scan://completed", ());
                 Ok(Some(ScanHandle {
@@ -745,21 +786,21 @@ pub async fn refresh_scan_subtrees(
             }
             Ok(SubtreeRefreshOutcome::NeedsFullRescan(_)) => {
                 // Restore a fresh read pool over the untouched previous store
-                // until the caller triggers a full scan.
+                // while keeping the sticky NeedsFullRescan taint so a later
+                // small mutation cannot bypass a required full rescan.
                 let restored_session = StoredScan::new(previous_scan_id, store_path);
                 let mut guard = registry.lock_state();
                 guard.latest = Some(restored_session);
-                guard.pending_refresh_paths = None;
+                guard.pending_refresh = PendingRefreshState::NeedsFullRescan;
                 Ok(None)
             }
             Err(error) => {
-                // Restore the untouched previous store pool before returning
-                // so concurrent readers never observe a missing session while
-                // the caller falls back to a full scan.
+                // Restore the untouched previous store pool while preserving
+                // the sticky NeedsFullRescan taint until a full scan succeeds.
                 let restored_session = StoredScan::new(previous_scan_id, store_path);
                 let mut guard = registry.lock_state();
                 guard.latest = Some(restored_session);
-                guard.pending_refresh_paths = None;
+                guard.pending_refresh = PendingRefreshState::NeedsFullRescan;
                 Err(error)
             }
         }
@@ -1360,6 +1401,104 @@ mod tests {
         let decoded: ScanResult = bincode::deserialize(committed).expect("fixture decodes");
         assert_eq!(decoded.entries_seen, 7);
         assert_eq!(decoded.root.logical_bytes, 1_536);
+    }
+
+    #[test]
+    fn sticky_full_rescan_taint_blocks_incremental_refresh_after_later_small_mutation() {
+        let registry = ScanRegistry::default();
+        let flag = registry.begin();
+        let store_path = PathBuf::from("/tmp/sticky-taint.sqlite");
+        finish_registered_scan_with_session(
+            &registry,
+            &flag,
+            Ok(()),
+            Some(StoredScan::new("scan-1".to_owned(), store_path.clone())),
+            None,
+            || {},
+        )
+        .expect("publish scan");
+
+        // Mutation 1 fails partially or overflows -> taints store as NeedsFullRescan.
+        registry.clear_changed_paths();
+        assert_eq!(
+            registry.lock_state().pending_refresh,
+            PendingRefreshState::NeedsFullRescan
+        );
+
+        // Mutation 2 (e.g. Restore of 1 item before a full scan runs) must NOT
+        // clear the sticky taint or re-enable incremental refresh.
+        registry.record_changed_paths(vec![PathBuf::from("/tmp/root/restored.bin")]);
+        assert_eq!(
+            registry.lock_state().pending_refresh,
+            PendingRefreshState::NeedsFullRescan
+        );
+        assert!(registry.take_pending_refresh_target().is_none());
+
+        // Only a newly completed full scan resets the taint to Clean.
+        let next_flag = registry.begin();
+        finish_registered_scan_with_session(
+            &registry,
+            &next_flag,
+            Ok(()),
+            Some(StoredScan::new("scan-2".to_owned(), store_path.clone())),
+            None,
+            || {},
+        )
+        .expect("publish second scan");
+        assert_eq!(
+            registry.lock_state().pending_refresh,
+            PendingRefreshState::Clean
+        );
+
+        // Clean small mutations accumulate until overflow.
+        registry.record_changed_paths(vec![PathBuf::from("/tmp/root/a.bin")]);
+        registry.record_changed_paths(vec![PathBuf::from("/tmp/root/b.bin")]);
+        let taken = registry
+            .take_pending_refresh_target()
+            .expect("incremental paths available");
+        assert_eq!(taken.0, store_path);
+        assert_eq!(
+            taken.1,
+            vec![
+                PathBuf::from("/tmp/root/a.bin"),
+                PathBuf::from("/tmp/root/b.bin")
+            ]
+        );
+        assert_eq!(taken.2, "scan-2");
+        assert_eq!(
+            registry.lock_state().pending_refresh,
+            PendingRefreshState::NeedsFullRescan
+        );
+    }
+
+    #[test]
+    fn overflowed_changed_paths_taint_registry_until_full_scan() {
+        let registry = ScanRegistry::default();
+        let flag = registry.begin();
+        finish_registered_scan_with_session(
+            &registry,
+            &flag,
+            Ok(()),
+            Some(StoredScan::new(
+                "scan-overflow".to_owned(),
+                PathBuf::from("/tmp/overflow.sqlite"),
+            )),
+            None,
+            || {},
+        )
+        .expect("publish scan");
+
+        let too_many: Vec<PathBuf> = (0..=crate::scan::refresh::MAX_INCREMENTAL_REFRESH_PATHS)
+            .map(|i| PathBuf::from(format!("/tmp/root/file-{i}.bin")))
+            .collect();
+        registry.record_changed_paths(too_many);
+        assert_eq!(
+            registry.lock_state().pending_refresh,
+            PendingRefreshState::NeedsFullRescan
+        );
+        // Subsequent single-path mutation must still require a full rescan.
+        registry.record_changed_paths(vec![PathBuf::from("/tmp/root/single.bin")]);
+        assert!(registry.take_pending_refresh_target().is_none());
     }
 
     #[test]

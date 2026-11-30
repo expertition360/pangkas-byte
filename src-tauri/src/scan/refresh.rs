@@ -944,9 +944,10 @@ fn insert_refreshed_item(
         .iter()
         .any(|excluded| fold::path_starts_with(path, excluded))
         || mount_ctx.is_excluded(path)
+        || mount_ctx.is_estimate(path)
     {
         return Ok(Some(
-            "restored path crosses a policy or mount exclusion boundary".to_owned(),
+            "restored path crosses a policy or mount boundary".to_owned(),
         ));
     }
 
@@ -1030,23 +1031,31 @@ fn insert_refreshed_item(
     Ok(None)
 }
 
+struct RefreshDirFrame {
+    parent_dir_id: i64,
+    parent_path: PathBuf,
+    dir_id: i64,
+    dir_path: PathBuf,
+    preserve_state: PreserveState,
+    dir_class_ctx: DirClassContext,
+    identity: super::authority::MetadataIdentity,
+    discovery_sequence: u64,
+    node: DirNode,
+    reader: DirectoryReader,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn walk_and_insert_dir(
-    connection: &Connection,
+fn open_refresh_dir_frame(
     parent_dir_id: i64,
     parent_path: &Path,
     dir_path: &Path,
     parent_preserve: PreserveState,
     parent_class_ctx: &DirClassContext,
     options: &ScanOptions,
-    ctx: &StoreContext,
     classifier: &Classifier,
-    mount_ctx: &MountContext,
-    active_exclusions: &[PathBuf],
     next_dir_id: &mut i64,
     next_sequence: &mut u64,
-    counters: &mut RefreshCounters,
-) -> Result<Result<DirNode, String>, String> {
+) -> Result<Result<RefreshDirFrame, String>, String> {
     let dir_name = dir_path
         .file_name()
         .map(|name| name.to_string_lossy())
@@ -1074,8 +1083,7 @@ fn walk_and_insert_dir(
         .checked_add(1)
         .ok_or_else(|| "scan sequence overflow".to_owned())?;
 
-    let mut node = DirNode::empty(dir_path.to_path_buf());
-    let mut reader = match DirectoryReader::open(dir_path) {
+    let reader = match DirectoryReader::open(dir_path) {
         Ok(reader) => reader,
         Err(error) => {
             return Ok(Err(format!(
@@ -1083,12 +1091,104 @@ fn walk_and_insert_dir(
             )));
         }
     };
+    Ok(Ok(RefreshDirFrame {
+        parent_dir_id,
+        parent_path: parent_path.to_path_buf(),
+        dir_id,
+        dir_path: dir_path.to_path_buf(),
+        preserve_state,
+        dir_class_ctx,
+        identity,
+        discovery_sequence,
+        node: DirNode::empty(dir_path.to_path_buf()),
+        reader,
+    }))
+}
 
-    while let Some(observation) = reader.next() {
+#[allow(clippy::too_many_arguments)]
+fn walk_and_insert_dir(
+    connection: &Connection,
+    parent_dir_id: i64,
+    parent_path: &Path,
+    dir_path: &Path,
+    parent_preserve: PreserveState,
+    parent_class_ctx: &DirClassContext,
+    options: &ScanOptions,
+    ctx: &StoreContext,
+    classifier: &Classifier,
+    mount_ctx: &MountContext,
+    active_exclusions: &[PathBuf],
+    next_dir_id: &mut i64,
+    next_sequence: &mut u64,
+    counters: &mut RefreshCounters,
+) -> Result<Result<DirNode, String>, String> {
+    let root_frame = match open_refresh_dir_frame(
+        parent_dir_id,
+        parent_path,
+        dir_path,
+        parent_preserve,
+        parent_class_ctx,
+        options,
+        classifier,
+        next_dir_id,
+        next_sequence,
+    )? {
+        Ok(frame) => frame,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    let mut stack = vec![root_frame];
+
+    while !stack.is_empty() {
+        let next_observation = {
+            let frame = stack.last_mut().expect("refresh stack is non-empty");
+            frame.reader.next()
+        };
+        let Some(observation) = next_observation else {
+            let mut finished = stack.pop().expect("refresh stack is non-empty");
+            let mut insert_stmt = connection
+                .prepare_cached(INSERT_ENTRY_SQL)
+                .map_err(|error| error.to_string())?;
+            let self_mask = with_prepared_directory_entry(
+                classifier,
+                finished.dir_id,
+                Some(finished.parent_dir_id),
+                &finished.dir_path,
+                Some(&finished.parent_path),
+                Some(&finished.dir_class_ctx),
+                finished.discovery_sequence,
+                &finished.node,
+                &finished.identity,
+                true,
+                false,
+                |entry| {
+                    execute_insert_entry(&mut insert_stmt, entry)?;
+                    counters.apply_row(
+                        EntryCountRow {
+                            kind: entry.kind,
+                            visible: entry.visible,
+                            deletion_authorized: entry.deletion_authorized,
+                            cleanup_bytes: sql_i64(entry.cleanup_bytes, "cleanup bytes")?,
+                            verdict_safe: entry.verdict == 1,
+                            large: entry.large,
+                            stale: entry.stale,
+                        },
+                        1,
+                        true,
+                    )
+                },
+            )?;
+            finished.node.self_mask = self_mask;
+            if let Some(parent) = stack.last_mut() {
+                parent.node.absorb_dir_rollup(&finished.node);
+                continue;
+            }
+            return Ok(Ok(finished.node));
+        };
         match observation {
             DirectoryObservation::Error { .. } => {
+                let current_path = &stack.last().expect("refresh stack is non-empty").dir_path;
                 return Ok(Err(format!(
-                    "read error while walking restored directory {dir_path:?}"
+                    "read error while walking restored directory {current_path:?}"
                 )));
             }
             DirectoryObservation::Entry(info) if info.is_dir && !info.is_symlink => {
@@ -1097,28 +1197,33 @@ fn walk_and_insert_dir(
                     .iter()
                     .any(|excluded| fold::path_starts_with(&child_path, excluded))
                     || mount_ctx.is_excluded(&child_path)
+                    || mount_ctx.is_estimate(&child_path)
                 {
                     return Ok(Err(
-                        "restored subtree crosses a policy or mount exclusion".to_owned()
+                        "restored subtree crosses a policy or mount boundary".to_owned()
                     ));
                 }
-                match walk_and_insert_dir(
-                    connection,
-                    dir_id,
-                    dir_path,
+                let (frame_dir_id, frame_dir_path, frame_preserve, frame_class_ctx) = {
+                    let frame = stack.last().expect("refresh stack is non-empty");
+                    (
+                        frame.dir_id,
+                        frame.dir_path.clone(),
+                        frame.preserve_state,
+                        frame.dir_class_ctx,
+                    )
+                };
+                match open_refresh_dir_frame(
+                    frame_dir_id,
+                    &frame_dir_path,
                     &child_path,
-                    preserve_state,
-                    &dir_class_ctx,
+                    frame_preserve,
+                    &frame_class_ctx,
                     options,
-                    ctx,
                     classifier,
-                    mount_ctx,
-                    active_exclusions,
                     next_dir_id,
                     next_sequence,
-                    counters,
                 )? {
-                    Ok(child_node) => node.absorb_dir_rollup(&child_node),
+                    Ok(child_frame) => stack.push(child_frame),
                     Err(reason) => return Ok(Err(reason)),
                 }
             }
@@ -1129,6 +1234,7 @@ fn walk_and_insert_dir(
                             .to_owned(),
                     ));
                 }
+                let frame = stack.last_mut().expect("refresh stack is non-empty");
                 let notable = fold::classify_notability_with_state(
                     info.logical_bytes,
                     info.modified_epoch,
@@ -1136,7 +1242,7 @@ fn walk_and_insert_dir(
                     &info.path,
                     ctx.large_bytes,
                     ctx.stale_secs,
-                    preserve_state,
+                    frame.preserve_state,
                     &options.preserve_prefixes,
                 );
                 let seq = *next_sequence;
@@ -1148,9 +1254,9 @@ fn walk_and_insert_dir(
                     .map_err(|error| error.to_string())?;
                 let file_mask = with_prepared_file_entry(
                     classifier,
-                    dir_id,
-                    dir_path,
-                    Some(&dir_class_ctx),
+                    frame.dir_id,
+                    &frame.dir_path,
+                    Some(&frame.dir_class_ctx),
                     seq,
                     &info,
                     false,
@@ -1174,59 +1280,30 @@ fn walk_and_insert_dir(
                         )
                     },
                 )?;
-                node.subtree_mask |= SUBTREE_MASK_HAS_CHILD | file_mask;
+                frame.node.subtree_mask |= SUBTREE_MASK_HAS_CHILD | file_mask;
                 if notable.is_some() {
-                    node.logical_bytes = node.logical_bytes.saturating_add(info.logical_bytes);
+                    frame.node.logical_bytes =
+                        frame.node.logical_bytes.saturating_add(info.logical_bytes);
                     match info.allocated_bytes {
                         Some(allocated) => {
-                            node.allocated_bytes = node.allocated_bytes.saturating_add(allocated);
+                            frame.node.allocated_bytes =
+                                frame.node.allocated_bytes.saturating_add(allocated);
                         }
-                        None => node.allocated_known = false,
+                        None => frame.node.allocated_known = false,
                     }
-                    node.notable_files = node.notable_files.saturating_add(1);
+                    frame.node.notable_files = frame.node.notable_files.saturating_add(1);
                 } else {
                     let age = fold::age_secs(info.modified_epoch, ctx.now_epoch_secs);
                     let band = fold::fold_band(age, ctx.stale_secs);
-                    node.fold_file(info.logical_bytes, info.allocated_bytes, true, band);
+                    frame
+                        .node
+                        .fold_file(info.logical_bytes, info.allocated_bytes, true, band);
                 }
             }
         }
     }
 
-    let mut insert_stmt = connection
-        .prepare_cached(INSERT_ENTRY_SQL)
-        .map_err(|error| error.to_string())?;
-    let self_mask = with_prepared_directory_entry(
-        classifier,
-        dir_id,
-        Some(parent_dir_id),
-        dir_path,
-        Some(parent_path),
-        Some(&dir_class_ctx),
-        discovery_sequence,
-        &node,
-        &identity,
-        true,
-        false,
-        |entry| {
-            execute_insert_entry(&mut insert_stmt, entry)?;
-            counters.apply_row(
-                EntryCountRow {
-                    kind: entry.kind,
-                    visible: entry.visible,
-                    deletion_authorized: entry.deletion_authorized,
-                    cleanup_bytes: sql_i64(entry.cleanup_bytes, "cleanup bytes")?,
-                    verdict_safe: entry.verdict == 1,
-                    large: entry.large,
-                    stale: entry.stale,
-                },
-                1,
-                true,
-            )
-        },
-    )?;
-    node.self_mask = self_mask;
-    Ok(Ok(node))
+    Err("iterative subtree refresh exited without finishing root frame".to_owned())
 }
 
 struct RecomputedDirRollup {
@@ -1954,5 +2031,66 @@ mod tests {
         let outcome =
             refresh_store_subtrees(&live_store, &[file], &changed_opts, &runtime).expect("refresh");
         assert!(matches!(outcome, SubtreeRefreshOutcome::NeedsFullRescan(_)));
+    }
+
+    #[test]
+    fn incremental_refresh_handles_deep_restored_directory_iteratively_with_full_scan_parity() {
+        let workspace = tempdir().expect("workspace");
+        let root = canonicalize_existing_path(workspace.path()).expect("canonical root");
+        let top = root.join(".npm").join("deep-chain");
+        let mut leaf = top.clone();
+        for depth in 0..64 {
+            leaf = leaf.join(format!("d{depth:02}"));
+        }
+        fs::create_dir_all(&leaf).expect("deep chain");
+        let leaf_file = leaf.join("payload.bin");
+        fs::write(&leaf_file, vec![b'd'; 4_096]).expect("leaf file");
+        let mid_file = top.join("d00").join("small.txt");
+        fs::write(&mid_file, vec![b's'; 64]).expect("mid file");
+
+        let opts = test_opts(root.clone(), &root);
+        let runtime = RuntimeClassifierConfig::default();
+        let stores = tempdir().expect("stores");
+        let live_store = stores.path().join("deep-live.sqlite");
+        let cancel = AtomicBool::new(false);
+        run_scan_to_store_with_runtime(
+            &opts,
+            runtime.clone(),
+            &cancel,
+            &mut |_| {},
+            &live_store,
+            StoreQuota::for_path(stores.path()).expect("quota"),
+        )
+        .expect("initial scan");
+
+        // Delete the entire 64-level subtree and refresh.
+        fs::remove_dir_all(&top).expect("remove deep chain");
+        assert_eq!(
+            refresh_store_subtrees(&live_store, std::slice::from_ref(&top), &opts, &runtime)
+                .expect("refresh after delete"),
+            SubtreeRefreshOutcome::Refreshed
+        );
+
+        // Recreate the 64-level subtree and refresh iteratively.
+        fs::create_dir_all(&leaf).expect("recreate deep chain");
+        fs::write(&leaf_file, vec![b'd'; 4_096]).expect("recreate leaf file");
+        fs::write(&mid_file, vec![b's'; 64]).expect("recreate mid file");
+        assert_eq!(
+            refresh_store_subtrees(&live_store, std::slice::from_ref(&top), &opts, &runtime)
+                .expect("refresh after restore"),
+            SubtreeRefreshOutcome::Refreshed
+        );
+
+        let fresh_store = stores.path().join("deep-fresh.sqlite");
+        run_scan_to_store_with_runtime(
+            &opts,
+            runtime,
+            &cancel,
+            &mut |_| {},
+            &fresh_store,
+            StoreQuota::for_path(stores.path()).expect("quota"),
+        )
+        .expect("fresh scan");
+        assert_stores_match(&live_store, &fresh_store);
     }
 }
