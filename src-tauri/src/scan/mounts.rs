@@ -81,6 +81,24 @@ impl MountContext {
         MountContext { mounts }
     }
 
+    /// True when no mounts are tracked so every mount lookup is a no-op.
+    pub fn is_empty(&self) -> bool {
+        self.mounts.is_empty()
+    }
+
+    /// True when any excluded mount sits beneath `dir` (meaning children of
+    /// `dir` still need per-entry exclusion checks).
+    pub fn has_excluded_descendant(&self, dir: &Path) -> bool {
+        if self.mounts.is_empty() {
+            return false;
+        }
+        self.mounts.iter().any(|(mount_point, info)| {
+            matches!(info.class, FsClass::Pseudo | FsClass::Remote)
+                && mount_point.starts_with(dir)
+                && mount_point.as_path() != dir
+        })
+    }
+
     /// True when traversal should not descend into this path's own subtree
     /// because it belongs to an excluded filesystem (pseudo or remote).
     pub fn is_excluded(&self, path: &Path) -> bool {

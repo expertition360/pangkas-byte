@@ -80,7 +80,7 @@ pub(crate) fn file_info_from_owned_meta(path: PathBuf, meta: &fs::Metadata) -> F
     {
         use std::os::unix::fs::MetadataExt as _;
         FileInfo {
-            path: path.to_path_buf(),
+            path,
             logical_bytes,
             allocated_bytes,
             modified_epoch,
@@ -99,7 +99,7 @@ pub(crate) fn file_info_from_owned_meta(path: PathBuf, meta: &fs::Metadata) -> F
         // behind the unstable `windows_by_handle` feature. Keep the stable
         // build honest until identity comes from a dedicated Windows adapter.
         FileInfo {
-            path: path.to_path_buf(),
+            path,
             logical_bytes,
             allocated_bytes,
             modified_epoch,
@@ -114,9 +114,9 @@ pub(crate) fn file_info_from_owned_meta(path: PathBuf, meta: &fs::Metadata) -> F
 }
 
 /// One directory entry with either its exact no-follow metadata or a gap.
-pub(crate) struct DirectoryObservation {
-    pub path: PathBuf,
-    pub info: io::Result<FileInfo>,
+pub(crate) enum DirectoryObservation {
+    Entry(FileInfo),
+    Error { path: PathBuf, error: io::Error },
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -148,13 +148,16 @@ mod directory_reader {
                     let metadata = fs::symlink_metadata(&path);
                     #[cfg(not(windows))]
                     let metadata = entry.metadata();
-                    let info =
-                        metadata.map(|metadata| file_info_from_owned_meta(path.clone(), &metadata));
-                    Some(DirectoryObservation { path, info })
+                    match metadata {
+                        Ok(metadata) => Some(DirectoryObservation::Entry(
+                            file_info_from_owned_meta(path, &metadata),
+                        )),
+                        Err(error) => Some(DirectoryObservation::Error { path, error }),
+                    }
                 }
-                Err(error) => Some(DirectoryObservation {
+                Err(error) => Some(DirectoryObservation::Error {
                     path: self.parent.join("<unreadable>"),
-                    info: Err(error),
+                    error,
                 }),
             }
         }
@@ -223,14 +226,16 @@ mod directory_reader {
                         return match entries.next()? {
                             Ok(entry) => {
                                 let path = entry.path();
-                                let info = entry.metadata().map(|metadata| {
-                                    file_info_from_owned_meta(path.clone(), &metadata)
-                                });
-                                Some(DirectoryObservation { path, info })
+                                match entry.metadata() {
+                                    Ok(metadata) => Some(DirectoryObservation::Entry(
+                                        file_info_from_owned_meta(path, &metadata),
+                                    )),
+                                    Err(error) => Some(DirectoryObservation::Error { path, error }),
+                                }
                             }
-                            Err(error) => Some(DirectoryObservation {
+                            Err(error) => Some(DirectoryObservation::Error {
                                 path: self.parent.join("<unreadable>"),
-                                info: Err(error),
+                                error,
                             }),
                         };
                     }
@@ -245,23 +250,23 @@ mod directory_reader {
                                 Ok(entries) => self.mode = ReaderMode::Standard(entries),
                                 Err(fallback_error) => {
                                     reader.finished = true;
-                                    return Some(DirectoryObservation {
+                                    return Some(DirectoryObservation::Error {
                                         path: self.parent.join("<unreadable>"),
-                                        info: Err(io::Error::new(
+                                        error: io::Error::new(
                                             fallback_error.kind(),
                                             format!(
                                                 "bulk listing failed ({error}); standard listing failed ({fallback_error})"
                                             ),
-                                        )),
+                                        ),
                                     });
                                 }
                             }
                         }
                         Err(error) => {
                             reader.finished = true;
-                            return Some(DirectoryObservation {
+                            return Some(DirectoryObservation::Error {
                                 path: self.parent.join("<unreadable>"),
-                                info: Err(error),
+                                error,
                             });
                         }
                     },
@@ -404,9 +409,9 @@ mod directory_reader {
         let path = parent.join(OsStr::from_bytes(name));
 
         if entry_error != 0 {
-            return Ok(DirectoryObservation {
+            return Ok(DirectoryObservation::Error {
                 path,
-                info: Err(io::Error::from_raw_os_error(entry_error as i32)),
+                error: io::Error::from_raw_os_error(entry_error as i32),
             });
         }
         // Firmlinks and mount points report the parent volume's stub (dev, ino)
@@ -489,7 +494,7 @@ mod directory_reader {
         let modified_pair = (modified.tv_sec, modified.tv_nsec);
         let changed_pair = (changed.tv_sec, changed.tv_nsec);
         let info = FileInfo {
-            path: path.clone(),
+            path,
             logical_bytes,
             allocated_bytes,
             modified_epoch: modified.tv_sec.max(0),
@@ -506,15 +511,14 @@ mod directory_reader {
                 object: Some(ObjectIdentity::Unix { device, inode }),
             },
         };
-        Ok(DirectoryObservation {
-            path,
-            info: Ok(info),
-        })
+        Ok(DirectoryObservation::Entry(info))
     }
 
     fn fallback_observation(path: PathBuf) -> io::Result<DirectoryObservation> {
-        let info = read_file_info(&path);
-        Ok(DirectoryObservation { path, info })
+        match read_file_info(&path) {
+            Ok(info) => Ok(DirectoryObservation::Entry(info)),
+            Err(error) => Ok(DirectoryObservation::Error { path, error }),
+        }
     }
 
     fn nonnegative_size(value: libc::off_t) -> io::Result<u64> {
@@ -601,10 +605,14 @@ mod macos_bulk_tests {
         let mut reader = DirectoryReader::open(root.path()).expect("bulk reader");
         let mut observed = BTreeMap::new();
         while let Some(entry) = reader.next() {
-            let info = entry.info.unwrap_or_else(|error| {
-                panic!("bulk metadata for {}: {error}", entry.path.display())
-            });
-            observed.insert(entry.path.clone(), info);
+            match entry {
+                DirectoryObservation::Entry(info) => {
+                    observed.insert(info.path.clone(), info);
+                }
+                DirectoryObservation::Error { path, error } => {
+                    panic!("bulk metadata for {}: {error}", path.display());
+                }
+            }
         }
 
         for path in [
@@ -636,23 +644,23 @@ mod macos_bulk_tests {
         let mut reader = DirectoryReader::open(Path::new("/")).expect("root bulk reader");
         let mut checked = 0_usize;
         while let Some(entry) = reader.next() {
-            let Ok(bulk) = entry.info else {
+            let DirectoryObservation::Entry(bulk) = entry else {
                 continue;
             };
-            let Ok(stat) = read_file_info(&entry.path) else {
+            let Ok(stat) = read_file_info(&bulk.path) else {
                 continue;
             };
             assert_eq!(
                 bulk.object_identity,
                 stat.object_identity,
                 "firmlink/mount identity mismatch for {}",
-                entry.path.display()
+                bulk.path.display()
             );
             assert_eq!(
                 bulk.is_dir,
                 stat.is_dir,
                 "dir kind mismatch for {}",
-                entry.path.display()
+                bulk.path.display()
             );
             checked += 1;
         }

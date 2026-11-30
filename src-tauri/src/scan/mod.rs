@@ -68,9 +68,51 @@ pub const POLICY_EXCLUDED_HOME_RELATIVE: &[&str] =
 #[cfg(not(target_os = "macos"))]
 pub const POLICY_EXCLUDED_HOME_RELATIVE: &[&str] = &[];
 
-/// True when `path` sits under a policy-excluded root. An explicit target
-/// inside an excluded root owns that subtree, so its descendants remain
-/// scannable.
+/// Precompute the policy-excluded roots that can actually appear beneath
+/// `target`. Any root that already contains `target` is owned by the explicit
+/// scan target; any root disjoint from `target` can never match a descendant.
+fn active_policy_exclusions_with_roots(
+    target: &Path,
+    home_path: &str,
+    excluded_roots: &[&str],
+    excluded_home_relative: &[&str],
+) -> Vec<PathBuf> {
+    let mut active = Vec::new();
+    for root in excluded_roots.iter().map(Path::new) {
+        if !fold::path_starts_with(target, root) && fold::path_starts_with(root, target) {
+            active.push(root.to_path_buf());
+        }
+    }
+    let home = Path::new(home_path);
+    if !home.as_os_str().is_empty() {
+        for rel in excluded_home_relative {
+            let excluded = home.join(rel);
+            if !fold::path_starts_with(target, &excluded)
+                && fold::path_starts_with(&excluded, target)
+            {
+                active.push(excluded);
+            }
+        }
+    }
+    active
+}
+
+fn active_policy_exclusions(target: &Path, home_path: &str) -> Vec<PathBuf> {
+    active_policy_exclusions_with_roots(
+        target,
+        home_path,
+        POLICY_EXCLUDED_ROOTS,
+        POLICY_EXCLUDED_HOME_RELATIVE,
+    )
+}
+
+fn dir_has_policy_descendants(dir: &Path, active_exclusions: &[PathBuf]) -> bool {
+    active_exclusions.iter().any(|excluded| {
+        fold::path_starts_with(excluded, dir) && !fold::path_starts_with(dir, excluded)
+    })
+}
+
+#[cfg(test)]
 fn is_policy_excluded_with_roots(
     path: &Path,
     target: &Path,
@@ -81,31 +123,15 @@ fn is_policy_excluded_with_roots(
     if path == target {
         return false;
     }
-    if excluded_roots
-        .iter()
-        .map(Path::new)
-        .any(|root| fold::path_starts_with(path, root) && !fold::path_starts_with(target, root))
-    {
-        return true;
-    }
-    let home = Path::new(home_path);
-    if home.as_os_str().is_empty() {
-        return false;
-    }
-    excluded_home_relative.iter().any(|rel| {
-        let excluded = home.join(rel);
-        fold::path_starts_with(path, &excluded) && !fold::path_starts_with(target, &excluded)
-    })
-}
-
-fn is_policy_excluded(path: &Path, target: &Path, home_path: &str) -> bool {
-    is_policy_excluded_with_roots(
-        path,
+    let active = active_policy_exclusions_with_roots(
         target,
         home_path,
-        POLICY_EXCLUDED_ROOTS,
-        POLICY_EXCLUDED_HOME_RELATIVE,
-    )
+        excluded_roots,
+        excluded_home_relative,
+    );
+    active
+        .iter()
+        .any(|excluded| fold::path_starts_with(path, excluded))
 }
 
 #[cfg(test)]
@@ -219,12 +245,16 @@ struct Frame {
     identity: Option<MetadataIdentity>,
     discovery_sequence: u64,
     authorization_complete: bool,
+    has_policy_descendants: bool,
+    has_excluded_mount_descendants: bool,
+    preserve_state: fold::PreserveState,
+    dir_class_ctx: Option<classifier::DirClassContext>,
 }
 
 /// Mutable state shared across the whole walk.
 struct Engine<'a, S: ScanSink> {
     opts: ScanOptions,
-    policy_target: PathBuf,
+    active_policy_exclusions: Arc<[PathBuf]>,
     cancel: &'a AtomicBool,
     entry_budget: Option<Arc<std::sync::atomic::AtomicU64>>,
     mount_ctx: MountContext,
@@ -243,6 +273,10 @@ trait ScanSink {
     /// Stored scans aggregate child rollups without retaining child nodes.
     fn retains_children(&self) -> bool;
 
+    fn classifier(&self) -> Option<&Classifier> {
+        None
+    }
+
     fn configure(&mut self, _opts: &ScanOptions) -> Result<(), String> {
         Ok(())
     }
@@ -257,6 +291,7 @@ trait ScanSink {
     fn record_file(
         &mut self,
         parent_path: &Path,
+        parent_class_ctx: Option<&classifier::DirClassContext>,
         sequence: u64,
         info: &walker::FileInfo,
         duplicate_link: bool,
@@ -271,6 +306,7 @@ trait ScanSink {
         &mut self,
         path: &Path,
         parent_path: Option<&Path>,
+        dir_class_ctx: Option<&classifier::DirClassContext>,
         sequence: u64,
         node: &DirNode,
         identity: &MetadataIdentity,
@@ -280,10 +316,12 @@ trait ScanSink {
 
     /// Persist an unfinished directory without changing the legacy memory
     /// sink's authorization list during cancellation unwind.
+    #[allow(clippy::too_many_arguments)]
     fn record_partial_directory(
         &mut self,
         _path: &Path,
         _parent_path: Option<&Path>,
+        _dir_class_ctx: Option<&classifier::DirClassContext>,
         _sequence: u64,
         _node: &DirNode,
         _identity: &MetadataIdentity,
@@ -332,6 +370,7 @@ impl ScanSink for MemorySink {
     fn record_file(
         &mut self,
         _parent_path: &Path,
+        _parent_class_ctx: Option<&classifier::DirClassContext>,
         _sequence: u64,
         info: &walker::FileInfo,
         _duplicate_link: bool,
@@ -355,6 +394,7 @@ impl ScanSink for MemorySink {
         &mut self,
         path: &Path,
         _parent_path: Option<&Path>,
+        _dir_class_ctx: Option<&classifier::DirClassContext>,
         _sequence: u64,
         node: &DirNode,
         identity: &MetadataIdentity,
@@ -409,6 +449,10 @@ impl ScanSink for StoreSink {
         false
     }
 
+    fn classifier(&self) -> Option<&Classifier> {
+        self.classifier.as_deref()
+    }
+
     fn configure(&mut self, opts: &ScanOptions) -> Result<(), String> {
         let platform = compile_target_platform();
         self.platform = Some(platform);
@@ -448,6 +492,7 @@ impl ScanSink for StoreSink {
     fn record_file(
         &mut self,
         parent_path: &Path,
+        parent_class_ctx: Option<&classifier::DirClassContext>,
         sequence: u64,
         info: &walker::FileInfo,
         duplicate_link: bool,
@@ -462,6 +507,7 @@ impl ScanSink for StoreSink {
         with_prepared_file_entry(
             classifier,
             parent_path,
+            parent_class_ctx,
             sequence,
             info,
             duplicate_link,
@@ -476,6 +522,7 @@ impl ScanSink for StoreSink {
         &mut self,
         path: &Path,
         parent_path: Option<&Path>,
+        dir_class_ctx: Option<&classifier::DirClassContext>,
         sequence: u64,
         node: &DirNode,
         identity: &MetadataIdentity,
@@ -490,6 +537,7 @@ impl ScanSink for StoreSink {
             classifier,
             path,
             parent_path,
+            dir_class_ctx,
             sequence,
             node,
             identity,
@@ -503,11 +551,21 @@ impl ScanSink for StoreSink {
         &mut self,
         path: &Path,
         parent_path: Option<&Path>,
+        dir_class_ctx: Option<&classifier::DirClassContext>,
         sequence: u64,
         node: &DirNode,
         identity: &MetadataIdentity,
     ) -> Result<(), String> {
-        self.record_directory(path, parent_path, sequence, node, identity, false, false)
+        self.record_directory(
+            path,
+            parent_path,
+            dir_class_ctx,
+            sequence,
+            node,
+            identity,
+            false,
+            false,
+        )
     }
 
     fn finish(
@@ -534,6 +592,7 @@ impl ScanSink for StoreSink {
 fn with_prepared_file_entry(
     classifier: &Classifier,
     parent_path: &Path,
+    parent_class_ctx: Option<&classifier::DirClassContext>,
     sequence: u64,
     info: &walker::FileInfo,
     duplicate_link: bool,
@@ -542,17 +601,31 @@ fn with_prepared_file_entry(
     estimated: bool,
     action: impl FnOnce(&StoredEntry<'_>) -> Result<(), String>,
 ) -> Result<(), String> {
-    let classification = visible.then(|| {
-        classifier.classify_index(
-            &info.path.to_string_lossy(),
+    let path = info.path.to_string_lossy();
+    let classification = visible.then(|| match parent_class_ctx {
+        Some(dir_ctx) => {
+            let file_name = info
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy())
+                .unwrap_or_default();
+            classifier.classify_index_in_dir(
+                dir_ctx,
+                path.as_ref(),
+                file_name.as_ref(),
+                info.logical_bytes,
+                Some(info.modified_epoch),
+            )
+        }
+        None => classifier.classify_index(
+            path.as_ref(),
             info.logical_bytes,
             Some(info.modified_epoch),
             false,
-        )
+        ),
     });
     let identity = identity_columns(&info.metadata_identity);
     let object_file_id = identity.object_file_id.as_deref();
-    let path = info.path.to_string_lossy();
     let parent = parent_path.to_string_lossy();
     let entry = StoredEntry {
         path: path.as_ref(),
@@ -606,6 +679,7 @@ fn with_prepared_directory_entry(
     classifier: &Classifier,
     path: &Path,
     parent_path: Option<&Path>,
+    dir_class_ctx: Option<&classifier::DirClassContext>,
     sequence: u64,
     node: &DirNode,
     identity: &MetadataIdentity,
@@ -613,11 +687,13 @@ fn with_prepared_directory_entry(
     is_root: bool,
     action: impl FnOnce(&StoredEntry<'_>) -> Result<(), String>,
 ) -> Result<(), String> {
-    let classification =
-        classifier.classify_index(&path.to_string_lossy(), node.logical_bytes, None, true);
+    let path_text = path.to_string_lossy();
+    let classification = match dir_class_ctx {
+        Some(dir_ctx) => classifier.classify_directory_index(dir_ctx, node.logical_bytes),
+        None => classifier.classify_index(path_text.as_ref(), node.logical_bytes, None, true),
+    };
     let identity_columns = identity_columns(identity);
     let object_file_id = identity_columns.object_file_id.as_deref();
-    let path_text = path.to_string_lossy();
     let parent_text = parent_path.map(|path| path.to_string_lossy());
     let entry = StoredEntry {
         path: path_text.as_ref(),
@@ -712,6 +788,10 @@ impl ScanSink for SharedStoreSink {
         false
     }
 
+    fn classifier(&self) -> Option<&Classifier> {
+        Some(&self.classifier)
+    }
+
     fn register_hardlink(&mut self, info: &walker::FileInfo) -> Result<bool, String> {
         if info.hardlink_count.is_some_and(|count| count <= 1) {
             return Ok(true);
@@ -729,6 +809,7 @@ impl ScanSink for SharedStoreSink {
     fn record_file(
         &mut self,
         parent_path: &Path,
+        parent_class_ctx: Option<&classifier::DirClassContext>,
         sequence: u64,
         info: &walker::FileInfo,
         duplicate_link: bool,
@@ -739,6 +820,7 @@ impl ScanSink for SharedStoreSink {
         with_prepared_file_entry(
             &self.classifier,
             parent_path,
+            parent_class_ctx,
             sequence,
             info,
             duplicate_link,
@@ -753,6 +835,7 @@ impl ScanSink for SharedStoreSink {
         &mut self,
         path: &Path,
         parent_path: Option<&Path>,
+        dir_class_ctx: Option<&classifier::DirClassContext>,
         sequence: u64,
         node: &DirNode,
         identity: &MetadataIdentity,
@@ -763,6 +846,7 @@ impl ScanSink for SharedStoreSink {
             &self.classifier,
             path,
             parent_path,
+            dir_class_ctx,
             sequence,
             node,
             identity,
@@ -776,6 +860,7 @@ impl ScanSink for SharedStoreSink {
         &mut self,
         path: &Path,
         parent_path: Option<&Path>,
+        dir_class_ctx: Option<&classifier::DirClassContext>,
         sequence: u64,
         node: &DirNode,
         identity: &MetadataIdentity,
@@ -784,6 +869,7 @@ impl ScanSink for SharedStoreSink {
             &self.classifier,
             path,
             parent_path,
+            dir_class_ctx,
             sequence,
             node,
             identity,
@@ -1004,11 +1090,17 @@ impl<'a, S: ScanSink> Engine<'a, S> {
     }
 
     fn tick(&mut self, current: &Path) {
+        let count_due = self.entries_seen.is_multiple_of(5_000);
+        let check_clock =
+            count_due || self.last_progress_emit.is_none() || self.entries_seen.is_multiple_of(256);
+        if !check_clock {
+            return;
+        }
         let now = Instant::now();
         let time_due = self
             .last_progress_emit
             .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(250));
-        if time_due || self.entries_seen.is_multiple_of(5_000) {
+        if time_due || count_due {
             self.last_progress_emit = Some(now);
             let snapshot = Progress {
                 entries_seen: self.entries_seen,
@@ -1045,37 +1137,62 @@ impl<'a, S: ScanSink> Engine<'a, S> {
         }
         self.entries_seen += 1;
         let sequence = self.next_sequence();
-        let path = observation.path;
-        if is_policy_excluded(&path, &self.policy_target, &self.opts.home_path) {
+        let check_policy = frame.has_policy_descendants;
+        let check_mount = frame.has_excluded_mount_descendants;
+        let (path, info_result) = match observation {
+            walker::DirectoryObservation::Entry(info) => {
+                if check_policy
+                    && self
+                        .active_policy_exclusions
+                        .iter()
+                        .any(|excluded| fold::path_starts_with(&info.path, excluded))
+                {
+                    let path = info.path;
+                    self.record_policy_skip_at(sequence, path.clone())?;
+                    frame.node.note_gap();
+                    frame.authorization_complete = false;
+                    self.tick(&path);
+                    return Ok(Step::Continue);
+                }
+                if check_mount && self.mount_ctx.is_excluded(&info.path) {
+                    let path = info.path;
+                    self.record_gap_at(sequence, path.clone(), GapStatus::ExcludedMount)?;
+                    frame.node.note_gap();
+                    frame.authorization_complete = false;
+                    self.tick(&path);
+                    return Ok(Step::Continue);
+                }
+                if info.is_dir {
+                    return Ok(Step::Descend { info, sequence });
+                }
+                return Ok(Step::Measure { info, sequence });
+            }
+            walker::DirectoryObservation::Error { path, error } => (path, error),
+        };
+        if check_policy
+            && self
+                .active_policy_exclusions
+                .iter()
+                .any(|excluded| fold::path_starts_with(&path, excluded))
+        {
             self.record_policy_skip_at(sequence, path.clone())?;
             frame.node.note_gap();
             frame.authorization_complete = false;
             self.tick(&path);
             return Ok(Step::Continue);
         }
-        if self.mount_ctx.is_excluded(&path) {
+        if check_mount && self.mount_ctx.is_excluded(&path) {
             self.record_gap_at(sequence, path.clone(), GapStatus::ExcludedMount)?;
             frame.node.note_gap();
             frame.authorization_complete = false;
             self.tick(&path);
             return Ok(Step::Continue);
         }
-        match observation.info {
-            Err(error) => {
-                self.record_gap_at(sequence, path.clone(), walker::gap_status_for(&error))?;
-                frame.node.note_gap();
-                frame.authorization_complete = false;
-                self.tick(&path);
-                Ok(Step::Continue)
-            }
-            Ok(info) => {
-                if info.is_dir {
-                    Ok(Step::Descend { info, sequence })
-                } else {
-                    Ok(Step::Measure { info, sequence })
-                }
-            }
-        }
+        self.record_gap_at(sequence, path.clone(), walker::gap_status_for(&info_result))?;
+        frame.node.note_gap();
+        frame.authorization_complete = false;
+        self.tick(&path);
+        Ok(Step::Continue)
     }
 }
 
@@ -1207,6 +1324,10 @@ struct RootTask {
     parent_path: PathBuf,
     info: walker::FileInfo,
     discovery_sequence: u64,
+    has_policy_descendants: bool,
+    has_excluded_mount_descendants: bool,
+    preserve_state: fold::PreserveState,
+    dir_class_ctx: Option<classifier::DirClassContext>,
 }
 
 struct WorkerReport {
@@ -1228,6 +1349,7 @@ struct FrontierNode {
     enumeration_complete: bool,
     authorization_complete: bool,
     parent_id: Option<usize>,
+    dir_class_ctx: Option<classifier::DirClassContext>,
 }
 
 enum WorkerEvent {
@@ -1239,6 +1361,57 @@ enum WorkerEvent {
     Finished(WorkerReport),
 }
 
+#[derive(Clone, Copy)]
+struct InitialDirState {
+    has_policy_descendants: bool,
+    has_excluded_mount_descendants: bool,
+    preserve_state: fold::PreserveState,
+    dir_class_ctx: Option<classifier::DirClassContext>,
+}
+
+impl<'a, S: ScanSink> Engine<'a, S> {
+    fn dir_state_for(&self, parent: Option<InitialDirState>, dir_path: &Path) -> InitialDirState {
+        let parent_has_policy = parent.map_or(!self.active_policy_exclusions.is_empty(), |p| {
+            p.has_policy_descendants
+        });
+        let parent_has_mount = parent.map_or(!self.mount_ctx.is_empty(), |p| {
+            p.has_excluded_mount_descendants
+        });
+        let has_policy_descendants = parent_has_policy
+            && dir_has_policy_descendants(dir_path, &self.active_policy_exclusions);
+        let has_excluded_mount_descendants =
+            parent_has_mount && self.mount_ctx.has_excluded_descendant(dir_path);
+        let preserve_state = fold::directory_preserve_state(
+            dir_path,
+            parent.map(|p| p.preserve_state),
+            &self.opts.preserve_prefixes,
+        );
+        let dir_class_ctx =
+            self.sink
+                .classifier()
+                .map(|classifier| match parent.and_then(|p| p.dir_class_ctx) {
+                    Some(parent_ctx) => {
+                        let child_name = dir_path
+                            .file_name()
+                            .map(|name| name.to_string_lossy())
+                            .unwrap_or_default();
+                        classifier.child_dir_context(
+                            &parent_ctx,
+                            &dir_path.to_string_lossy(),
+                            child_name.as_ref(),
+                        )
+                    }
+                    None => classifier.dir_context(&dir_path.to_string_lossy()),
+                });
+        InitialDirState {
+            has_policy_descendants,
+            has_excluded_mount_descendants,
+            preserve_state,
+            dir_class_ctx,
+        }
+    }
+}
+
 fn run_parallel_store_walk(
     normalized_opts: ScanOptions,
     cancel: &AtomicBool,
@@ -1248,11 +1421,14 @@ fn run_parallel_store_walk(
     let entry_budget = (normalized_opts.max_entries > 0)
         .then(|| Arc::new(AtomicU64::new(normalized_opts.max_entries)));
     let policy_target = normalized_opts.target.clone();
+    let active_exclusions: Arc<[PathBuf]> =
+        active_policy_exclusions(&policy_target, &normalized_opts.home_path).into();
+    let mount_ctx = MountContext::for_current_system();
     let mut engine = Engine {
-        policy_target: policy_target.clone(),
+        active_policy_exclusions: Arc::clone(&active_exclusions),
         cancel,
         entry_budget: entry_budget.clone(),
-        mount_ctx: MountContext::for_current_system(),
+        mount_ctx,
         progress_cb,
         entries_seen: 0,
         bytes_seen: 0,
@@ -1269,13 +1445,22 @@ fn run_parallel_store_walk(
         walker::read_file_info(&policy_target).map_err(|_| ScanError::InvalidTarget {
             path: policy_target.clone(),
         })?;
+    let root_state = engine.dir_state_for(None, &root_info.path);
     let mut frontier: Vec<Option<FrontierNode>> = vec![None];
-    let mut pending: VecDeque<(usize, usize, Option<usize>, u64, walker::FileInfo)> =
-        VecDeque::from([(0, 0, None, 0, root_info)]);
+    let mut pending: VecDeque<(
+        usize,
+        usize,
+        Option<usize>,
+        u64,
+        walker::FileInfo,
+        InitialDirState,
+    )> = VecDeque::from([(0, 0, None, 0, root_info, root_state)]);
     let mut tasks = Vec::new();
     let mut cancelled = false;
 
-    while let Some((node_id, depth, parent_id, discovery_sequence, info)) = pending.pop_front() {
+    while let Some((node_id, depth, parent_id, discovery_sequence, info, dir_state)) =
+        pending.pop_front()
+    {
         let directory_path = info.path.clone();
         let iterator = match walker::DirectoryReader::open(&directory_path) {
             Ok(iterator) => iterator,
@@ -1310,6 +1495,10 @@ fn run_parallel_store_walk(
             identity: Some(info.metadata_identity),
             discovery_sequence,
             authorization_complete: true,
+            has_policy_descendants: dir_state.has_policy_descendants,
+            has_excluded_mount_descendants: dir_state.has_excluded_mount_descendants,
+            preserve_state: dir_state.preserve_state,
+            dir_class_ctx: dir_state.dir_class_ctx,
         };
         let mut enumeration_complete = true;
 
@@ -1323,11 +1512,25 @@ fn run_parallel_store_walk(
                 }
                 Step::Continue => {}
                 Step::Descend { info, sequence } => {
+                    let parent_state = InitialDirState {
+                        has_policy_descendants: frame.has_policy_descendants,
+                        has_excluded_mount_descendants: frame.has_excluded_mount_descendants,
+                        preserve_state: frame.preserve_state,
+                        dir_class_ctx: frame.dir_class_ctx,
+                    };
+                    let next_state = engine.dir_state_for(Some(parent_state), &info.path);
                     let child_depth = depth + 1;
                     if child_depth < PARALLEL_FRONTIER_DEPTH {
                         let child_id = frontier.len();
                         frontier.push(None);
-                        pending.push_back((child_id, child_depth, Some(node_id), sequence, info));
+                        pending.push_back((
+                            child_id,
+                            child_depth,
+                            Some(node_id),
+                            sequence,
+                            info,
+                            next_state,
+                        ));
                     } else {
                         tasks.push(RootTask {
                             id: tasks.len(),
@@ -1335,6 +1538,11 @@ fn run_parallel_store_walk(
                             parent_path: frame.node.path.clone(),
                             info,
                             discovery_sequence: sequence,
+                            has_policy_descendants: next_state.has_policy_descendants,
+                            has_excluded_mount_descendants: next_state
+                                .has_excluded_mount_descendants,
+                            preserve_state: next_state.preserve_state,
+                            dir_class_ctx: next_state.dir_class_ctx,
                         });
                     }
                 }
@@ -1351,6 +1559,7 @@ fn run_parallel_store_walk(
             enumeration_complete,
             authorization_complete: frame.authorization_complete,
             parent_id,
+            dir_class_ctx: frame.dir_class_ctx,
         });
         if cancelled {
             break;
@@ -1363,7 +1572,7 @@ fn run_parallel_store_walk(
                 parent.authorization_complete = false;
             }
         }
-        for (_, _, parent_id, _, _) in &pending {
+        for (_, _, parent_id, _, _, _) in &pending {
             if let Some(parent) = parent_id.and_then(|id| frontier[id].as_mut()) {
                 parent.authorization_complete = false;
             }
@@ -1397,7 +1606,7 @@ fn run_parallel_store_walk(
                 let stop = Arc::clone(&stop);
                 let worker_opts = Arc::clone(&worker_opts);
                 let shared_mounts = Arc::clone(&shared_mounts);
-                let policy_target = policy_target.clone();
+                let active_exclusions = Arc::clone(&active_exclusions);
                 let entry_budget = entry_budget.clone();
                 let sink = engine.sink.clone();
                 let events_tx = events_tx.clone();
@@ -1426,7 +1635,7 @@ fn run_parallel_store_walk(
                         }
                     };
                     let mut worker = Engine {
-                        policy_target: policy_target.clone(),
+                        active_policy_exclusions: Arc::clone(&active_exclusions),
                         cancel,
                         entry_budget: entry_budget.clone(),
                         mount_ctx: (*shared_mounts).clone(),
@@ -1441,12 +1650,19 @@ fn run_parallel_store_walk(
                         sink: sink.clone(),
                         opts,
                     };
+                    let initial_state = InitialDirState {
+                        has_policy_descendants: task.has_policy_descendants,
+                        has_excluded_mount_descendants: task.has_excluded_mount_descendants,
+                        preserve_state: task.preserve_state,
+                        dir_class_ctx: task.dir_class_ctx,
+                    };
                     let result = walk_engine_from_root(
                         &mut worker,
                         task.info,
                         task.discovery_sequence,
                         Some(&task.parent_path),
                         false,
+                        Some(initial_state),
                     );
                     if matches!(
                         result,
@@ -1575,6 +1791,7 @@ fn run_parallel_store_walk(
             enumeration_complete,
             authorization_complete,
             parent_id,
+            dir_class_ctx,
         } = frontier_node;
         let directory_complete = enumeration_complete
             && authorization_complete
@@ -1593,6 +1810,7 @@ fn run_parallel_store_walk(
             .record_directory(
                 &node.path,
                 parent_path.as_deref(),
+                dir_class_ctx.as_ref(),
                 discovery_sequence,
                 &node,
                 &identity,
@@ -1671,8 +1889,10 @@ fn run_prepared_scan<S: ScanSink>(
 ) -> Result<ScanResult, ScanError> {
     let entry_budget = (normalized_opts.max_entries > 0)
         .then(|| Arc::new(AtomicU64::new(normalized_opts.max_entries)));
+    let active_exclusions: Arc<[PathBuf]> =
+        active_policy_exclusions(&normalized_opts.target, &normalized_opts.home_path).into();
     let mut engine = Engine {
-        policy_target: normalized_opts.target.clone(),
+        active_policy_exclusions: active_exclusions,
         cancel,
         entry_budget,
         mount_ctx: MountContext::for_current_system(),
@@ -1746,7 +1966,7 @@ fn walk_engine<S: ScanSink>(
     let root_info = walker::read_file_info(&target).map_err(|_| ScanError::InvalidTarget {
         path: target.clone(),
     })?;
-    walk_engine_from_root(engine, root_info, 0, None, true)
+    walk_engine_from_root(engine, root_info, 0, None, true, None)
 }
 
 fn walk_engine_from_root<S: ScanSink>(
@@ -1755,6 +1975,7 @@ fn walk_engine_from_root<S: ScanSink>(
     discovery_sequence: u64,
     parent_path: Option<&Path>,
     is_scan_root: bool,
+    initial_state: Option<InitialDirState>,
 ) -> Result<(DirNode, bool, bool), ScanError> {
     let target = root_info.path.clone();
     let root_iterator =
@@ -1763,6 +1984,7 @@ fn walk_engine_from_root<S: ScanSink>(
             status: walker::gap_status_for(&err),
         })?;
 
+    let root_state = initial_state.unwrap_or_else(|| engine.dir_state_for(None, &target));
     let estimated_root = engine.mount_ctx.is_estimate(&target);
     let mut stack = vec![Frame {
         node: DirNode {
@@ -1773,6 +1995,10 @@ fn walk_engine_from_root<S: ScanSink>(
         identity: Some(root_info.metadata_identity),
         discovery_sequence,
         authorization_complete: true,
+        has_policy_descendants: root_state.has_policy_descendants,
+        has_excluded_mount_descendants: root_state.has_excluded_mount_descendants,
+        preserve_state: root_state.preserve_state,
+        dir_class_ctx: root_state.dir_class_ctx,
     }];
 
     let mut cancelled = false;
@@ -1799,6 +2025,8 @@ fn walk_engine_from_root<S: ScanSink>(
                     identity,
                     discovery_sequence,
                     authorization_complete,
+                    dir_class_ctx,
+                    ..
                 } = finished;
                 let identity_available = identity
                     .as_ref()
@@ -1809,6 +2037,7 @@ fn walk_engine_from_root<S: ScanSink>(
                 if let Err(message) = engine.sink.record_directory(
                     &node.path,
                     Some(&parent_path),
+                    dir_class_ctx.as_ref(),
                     discovery_sequence,
                     &node,
                     identity.as_ref().expect("child directory has identity"),
@@ -1827,26 +2056,43 @@ fn walk_engine_from_root<S: ScanSink>(
             }
             Step::Descend { info, sequence } => {
                 let path = info.path.clone();
-                let inherited_estimate = stack.last().is_some_and(|frame| frame.node.estimated);
+                let (inherited_estimate, parent_state) = match stack.last() {
+                    Some(frame) => (
+                        frame.node.estimated,
+                        Some(InitialDirState {
+                            has_policy_descendants: frame.has_policy_descendants,
+                            has_excluded_mount_descendants: frame.has_excluded_mount_descendants,
+                            preserve_state: frame.preserve_state,
+                            dir_class_ctx: frame.dir_class_ctx,
+                        }),
+                    ),
+                    None => (false, None),
+                };
                 match walker::DirectoryReader::open(&path) {
                     Ok(iterator) => {
-                        let estimated = engine.mount_ctx.is_estimate(&path) || inherited_estimate;
+                        let estimated = inherited_estimate || engine.mount_ctx.is_estimate(&path);
+                        let next_state = engine.dir_state_for(parent_state, &path);
                         stack.push(Frame {
                             node: DirNode {
                                 estimated,
-                                ..DirNode::empty(path.clone())
+                                ..DirNode::empty(path)
                             },
                             iterator,
                             identity: Some(info.metadata_identity),
                             discovery_sequence: sequence,
                             authorization_complete: true,
+                            has_policy_descendants: next_state.has_policy_descendants,
+                            has_excluded_mount_descendants: next_state
+                                .has_excluded_mount_descendants,
+                            preserve_state: next_state.preserve_state,
+                            dir_class_ctx: next_state.dir_class_ctx,
                         });
                     }
                     Err(err) => {
                         // A directory that lists its children for us but then
                         // refuses re-listing is rare; treat as any other gap.
                         let status = walker::gap_status_for(&err);
-                        engine.record_gap(path.clone(), status)?;
+                        engine.record_gap(path, status)?;
                         if let Some(parent) = stack.last_mut() {
                             parent.node.note_gap();
                             parent.authorization_complete = false;
@@ -1879,6 +2125,7 @@ fn walk_engine_from_root<S: ScanSink>(
                     .record_partial_directory(
                         &finished.node.path,
                         Some(&parent_path),
+                        finished.dir_class_ctx.as_ref(),
                         finished.discovery_sequence,
                         &finished.node,
                         finished
@@ -1911,6 +2158,7 @@ fn walk_engine_from_root<S: ScanSink>(
     if let Err(message) = engine.sink.record_directory(
         &root.path,
         parent_path,
+        root_frame.dir_class_ctx.as_ref(),
         root_frame.discovery_sequence,
         &root,
         root_frame
@@ -1941,19 +2189,21 @@ fn measure_file<S: ScanSink>(
         engine.bytes_seen += info.logical_bytes;
     }
 
-    let notable = fold::classify_notability(
+    let notable = fold::classify_notability_with_state(
         info.logical_bytes,
         info.modified_epoch,
         engine.opts.now_epoch_secs,
         &info.path,
         engine.opts.large_bytes,
         engine.opts.stale_secs,
+        parent.preserve_state,
         &engine.opts.preserve_prefixes,
     );
     engine
         .sink
         .record_file(
             &parent.node.path,
+            parent.dir_class_ctx.as_ref(),
             sequence,
             &info,
             duplicate_link,
@@ -1969,11 +2219,23 @@ fn measure_file<S: ScanSink>(
 
     match notable {
         Some(_) => {
-            let file_node = walker::build_file_node(&info, duplicate_link, counts_toward_unique);
             if engine.sink.retains_children() {
+                let file_node =
+                    walker::build_file_node(&info, duplicate_link, counts_toward_unique);
                 parent.node.absorb_file(&file_node);
             } else {
-                parent.node.absorb_file_rollup(&file_node);
+                if counts_toward_unique {
+                    parent.node.logical_bytes =
+                        parent.node.logical_bytes.saturating_add(info.logical_bytes);
+                    match info.allocated_bytes {
+                        Some(allocated) => {
+                            parent.node.allocated_bytes =
+                                parent.node.allocated_bytes.saturating_add(allocated);
+                        }
+                        None => parent.node.allocated_known = false,
+                    }
+                }
+                parent.node.notable_files = parent.node.notable_files.saturating_add(1);
             }
         }
         None => {
@@ -2287,7 +2549,7 @@ mod tests {
         let mut progress = |_: &Progress| {};
         let mut engine = Engine {
             opts: default_opts(PathBuf::from("scan")),
-            policy_target: PathBuf::from("scan"),
+            active_policy_exclusions: Arc::from([]),
             cancel: &cancel,
             entry_budget: None,
             mount_ctx: MountContext::empty(),

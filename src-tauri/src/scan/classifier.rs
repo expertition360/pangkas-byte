@@ -105,6 +105,28 @@ pub(crate) struct ClassificationIndex {
     pub stale: bool,
 }
 
+/// Inherited directory-level classification state propagated down the DFS stack.
+///
+/// Outside the handful of ancestor directories leading into `$HOME`, categories,
+/// protected zones, or multi-segment cloud prefixes, child directories and files
+/// inherit this compact `Copy` value with zero path parsing or heap allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DirClassContext {
+    category_index: Option<usize>,
+    in_system_zone: bool,
+    in_home_protected_zone: bool,
+    in_cloud_sync: bool,
+    has_parent_traversal: bool,
+    needs_child_reeval: bool,
+    at_multi_cloud_prefix: bool,
+}
+
+impl DirClassContext {
+    fn fast_inherit(&self) -> bool {
+        !self.needs_child_reeval && !self.at_multi_cloud_prefix
+    }
+}
+
 /// The serializable shape returned for a normal result receipt.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -144,6 +166,8 @@ pub struct Classifier {
     protected_home_paths: Vec<Vec<String>>,
     protected_system_paths: Vec<Vec<String>>,
     cloud_sync_paths: Vec<Vec<String>>,
+    single_cloud_segments: Vec<String>,
+    multi_cloud_heads: Vec<String>,
 }
 
 impl Classifier {
@@ -184,11 +208,28 @@ impl Classifier {
             .iter()
             .map(|path| segments_of(path, case_fold))
             .collect();
-        let cloud_sync_paths = pack
+        let cloud_sync_paths: Vec<Vec<String>> = pack
             .cloud_sync_prefixes
             .iter()
             .map(|path| segments_of(path, true))
             .collect();
+        let mut single_cloud_segments = Vec::new();
+        let mut multi_cloud_heads = Vec::new();
+        for segments in &cloud_sync_paths {
+            match segments.as_slice() {
+                [single] => {
+                    if !single_cloud_segments.contains(single) {
+                        single_cloud_segments.push(single.clone());
+                    }
+                }
+                [head, ..] => {
+                    if !multi_cloud_heads.contains(head) {
+                        multi_cloud_heads.push(head.clone());
+                    }
+                }
+                [] => {}
+            }
+        }
         Self {
             platform,
             now_epoch_secs,
@@ -200,6 +241,8 @@ impl Classifier {
             protected_home_paths,
             protected_system_paths,
             cloud_sync_paths,
+            single_cloud_segments,
+            multi_cloud_heads,
         }
     }
 
@@ -334,6 +377,257 @@ impl Classifier {
             verdict_safe: evaluation.verdict_safe,
             large: evaluation.large,
             stale: evaluation.stale,
+        }
+    }
+
+    /// Compute the inherited classification context for one directory path.
+    pub(crate) fn dir_context(&self, dir_path: &str) -> DirClassContext {
+        let case_fold = self.platform == "win32" || self.platform == "darwin";
+        let (absolute_segments, has_parent_traversal) = parse_path_segments(dir_path, case_fold);
+        let is_under_home = !self.home_segments.is_empty()
+            && starts_with_segments(&absolute_segments, &self.home_segments);
+        let is_home_ancestor = !self.home_segments.is_empty()
+            && absolute_segments.len() < self.home_segments.len()
+            && starts_with_segments(&self.home_segments, &absolute_segments);
+        let home_relative = if is_under_home {
+            &absolute_segments[self.home_segments.len()..]
+        } else {
+            &[]
+        };
+        let lowered_home;
+        let home_relative_lowered = if case_fold {
+            home_relative
+        } else {
+            lowered_home = lowercase_segments(home_relative);
+            &lowered_home
+        };
+        let lowered_absolute;
+        let absolute_segments_lowered = if case_fold {
+            absolute_segments.as_slice()
+        } else {
+            lowered_absolute = lowercase_segments(&absolute_segments);
+            &lowered_absolute
+        };
+
+        let category_index = match_category_index(home_relative_lowered, &self.category_paths);
+        let system_segments = system_comparable_segments(&absolute_segments, &self.platform);
+        let zones = check_zones(
+            system_segments,
+            absolute_segments_lowered,
+            home_relative,
+            home_relative_lowered,
+            is_under_home,
+            &self.protected_system_paths,
+            &self.protected_home_paths,
+            &self.cloud_sync_paths,
+        );
+
+        let needs_system = !zones.in_system_zone
+            && self
+                .protected_system_paths
+                .iter()
+                .any(|zone| is_strict_segment_prefix(system_segments, zone));
+        let needs_home_zone = is_under_home
+            && !zones.in_home_protected_zone
+            && self
+                .protected_home_paths
+                .iter()
+                .any(|zone| is_strict_segment_prefix(home_relative, zone));
+        let needs_category = is_under_home
+            && category_index.is_none()
+            && self.category_paths.iter().any(|paths| {
+                paths
+                    .iter()
+                    .any(|prefix| is_strict_segment_prefix(home_relative_lowered, prefix))
+            });
+        let at_multi_cloud_prefix = !zones.in_cloud_sync
+            && has_trailing_cloud_prefix(absolute_segments_lowered, &self.cloud_sync_paths);
+
+        DirClassContext {
+            category_index,
+            in_system_zone: zones.in_system_zone,
+            in_home_protected_zone: zones.in_home_protected_zone,
+            in_cloud_sync: zones.in_cloud_sync,
+            has_parent_traversal,
+            needs_child_reeval: is_home_ancestor
+                || needs_system
+                || needs_home_zone
+                || needs_category,
+            at_multi_cloud_prefix,
+        }
+    }
+
+    /// Resolve a child directory's classification context from its parent.
+    /// Copies the parent context in O(1) when the child cannot cross any rule
+    /// or cloud-sync boundary.
+    pub(crate) fn child_dir_context(
+        &self,
+        parent: &DirClassContext,
+        child_path: &str,
+        child_name: &str,
+    ) -> DirClassContext {
+        if !parent.fast_inherit()
+            || child_name.is_empty()
+            || child_name == "."
+            || child_name == ".."
+            || child_name.contains('\\')
+            || child_name.contains('/')
+        {
+            return self.dir_context(child_path);
+        }
+        if !parent.in_cloud_sync
+            && (self.matches_single_cloud_name(child_name)
+                || self.matches_multi_cloud_head_name(child_name))
+        {
+            return self.dir_context(child_path);
+        }
+        *parent
+    }
+
+    /// Classify a directory using its already-resolved [`DirClassContext`].
+    pub(crate) fn classify_directory_index(
+        &self,
+        dir_ctx: &DirClassContext,
+        logical_bytes: u64,
+    ) -> ClassificationIndex {
+        self.score_from_resolved(
+            dir_ctx.category_index,
+            ZoneCheckResult {
+                in_system_zone: dir_ctx.in_system_zone,
+                in_home_protected_zone: dir_ctx.in_home_protected_zone,
+                in_cloud_sync: dir_ctx.in_cloud_sync,
+            },
+            dir_ctx.has_parent_traversal,
+            "",
+            logical_bytes,
+            None,
+            true,
+        )
+    }
+
+    /// Classify a file inside `parent` with zero path allocations on the common
+    /// path. Falls back to full path classification only on rare rule-boundary
+    /// directories or names containing path separators.
+    pub(crate) fn classify_index_in_dir(
+        &self,
+        parent: &DirClassContext,
+        full_path: &str,
+        file_name: &str,
+        logical_bytes: u64,
+        modified_time: Option<i64>,
+    ) -> ClassificationIndex {
+        if !parent.fast_inherit()
+            || file_name.is_empty()
+            || file_name == "."
+            || file_name == ".."
+            || file_name.contains('\\')
+            || file_name.contains('/')
+        {
+            return self.classify_index(full_path, logical_bytes, modified_time, false);
+        }
+        let in_cloud_sync = parent.in_cloud_sync || self.matches_single_cloud_name(file_name);
+        self.score_from_resolved(
+            parent.category_index,
+            ZoneCheckResult {
+                in_system_zone: parent.in_system_zone,
+                in_home_protected_zone: parent.in_home_protected_zone,
+                in_cloud_sync,
+            },
+            parent.has_parent_traversal,
+            file_name,
+            logical_bytes,
+            modified_time,
+            false,
+        )
+    }
+
+    fn matches_single_cloud_name(&self, name: &str) -> bool {
+        self.single_cloud_segments
+            .iter()
+            .any(|target| matches_cloud_segment_raw(name, target))
+    }
+
+    fn matches_multi_cloud_head_name(&self, name: &str) -> bool {
+        self.multi_cloud_heads
+            .iter()
+            .any(|target| matches_cloud_segment_raw(name, target))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn score_from_resolved(
+        &self,
+        category_index: Option<usize>,
+        zones: ZoneCheckResult,
+        has_parent_traversal: bool,
+        file_name: &str,
+        logical_bytes: u64,
+        modified_time: Option<i64>,
+        is_dir: bool,
+    ) -> ClassificationIndex {
+        let category = category_index.map(|index| &self.pack.categories[index]);
+        let age_secs = modified_time.map(|modified| {
+            (i128::from(self.now_epoch_secs) - i128::from(modified)).max(0) as u128
+        });
+        let large = logical_bytes >= self.large_bytes;
+        let stale = age_secs.is_some_and(|secs| secs >= u128::from(self.stale_secs));
+        let is_risky_or_caution = category.is_some_and(|item| item.rating != "safe");
+        if has_parent_traversal
+            || zones.in_system_zone
+            || zones.in_home_protected_zone
+            || zones.in_cloud_sync
+            || is_risky_or_caution
+        {
+            return ClassificationIndex {
+                verdict_safe: false,
+                large,
+                stale,
+            };
+        }
+        let age_days = age_secs.map(|secs| (secs / (DAY_SECS as u128)) as u64);
+        let cache_temp_by_category = category.is_some_and(|item| item.rating != "risky");
+        let location_class = if zones.in_home_protected_zone {
+            LocationClass::UserContent
+        } else if cache_temp_by_category {
+            LocationClass::CacheTemp
+        } else {
+            LocationClass::Other
+        };
+        let weights = &self.pack.signal_weights;
+        let mut score = if cache_temp_by_category {
+            weights.category_match
+        } else {
+            0.0
+        };
+        score += match location_class {
+            LocationClass::CacheTemp => weights.location_cache,
+            LocationClass::UserContent => -weights.location_user_content,
+            LocationClass::Other => 0.0,
+        };
+        if !is_dir {
+            if let Some(days) = age_days {
+                score += js_round(weights.age_saturating * (days as f64 / 30.0).min(1.0));
+            }
+        }
+        if location_class == LocationClass::CacheTemp {
+            if let Some(ext) = extension_slice(file_name) {
+                if self
+                    .pack
+                    .extension_families
+                    .iter()
+                    .any(|family| eq_ignore_case(ext, family))
+                {
+                    score += weights.extension_family;
+                }
+            }
+            let denominator = self.large_bytes.max(1) as f64;
+            score += js_round(
+                weights.size_boost_in_cache * ((logical_bytes as f64) / denominator).min(1.0),
+            );
+        }
+        ClassificationIndex {
+            verdict_safe: score >= self.pack.promotion_threshold,
+            large,
+            stale,
         }
     }
 
@@ -687,19 +981,89 @@ fn contains_cloud_run(hay: &[String], needle: &[String]) -> bool {
     false
 }
 
+fn is_strict_segment_prefix(segments: &[String], full: &[String]) -> bool {
+    segments.len() < full.len()
+        && segments
+            .iter()
+            .enumerate()
+            .all(|(index, actual)| *actual == full[index])
+}
+
+fn eq_ignore_case(raw: &str, expected_lower: &str) -> bool {
+    if raw.is_ascii() && expected_lower.is_ascii() {
+        raw.eq_ignore_ascii_case(expected_lower)
+    } else {
+        raw.to_lowercase() == expected_lower
+    }
+}
+
+fn matches_cloud_segment_raw(raw: &str, target_lower: &str) -> bool {
+    if eq_ignore_case(raw, target_lower) {
+        return true;
+    }
+    if target_lower == "onedrive" {
+        if let Some(prefix) = raw.get(.."onedrive - ".len()) {
+            return prefix.eq_ignore_ascii_case("onedrive - ");
+        }
+        return false;
+    }
+    if target_lower == "dropbox" {
+        if let Some(prefix) = raw.get(.."dropbox (".len()) {
+            return prefix.eq_ignore_ascii_case("dropbox (");
+        }
+        return false;
+    }
+    false
+}
+
+fn has_trailing_cloud_prefix(segments_lower: &[String], cloud_sync_paths: &[Vec<String>]) -> bool {
+    for needle in cloud_sync_paths {
+        if needle.len() < 2 {
+            continue;
+        }
+        let max_prefix = (needle.len() - 1).min(segments_lower.len());
+        for prefix_len in 1..=max_prefix {
+            let tail = &segments_lower[segments_lower.len() - prefix_len..];
+            if tail
+                .iter()
+                .enumerate()
+                .all(|(index, segment)| matches_cloud_segment(segment, &needle[index]))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn match_category_index(
+    home_relative_lowered: &[String],
+    category_paths: &[Vec<Vec<String>>],
+) -> Option<usize> {
+    for (index, paths) in category_paths.iter().enumerate() {
+        for prefix in paths {
+            if starts_with_segments(home_relative_lowered, prefix) {
+                return Some(index);
+            }
+        }
+    }
+    None
+}
+
+fn extension_slice(file_name: &str) -> Option<&str> {
+    let dot = file_name.rfind('.')?;
+    if dot == 0 || dot == file_name.len() - 1 {
+        return None;
+    }
+    Some(&file_name[dot + 1..])
+}
+
 fn match_category<'a>(
     home_relative_lowered: &[String],
     categories: &'a [RuleCategory],
     category_paths: &[Vec<Vec<String>>],
 ) -> Option<&'a RuleCategory> {
-    for (category, paths) in categories.iter().zip(category_paths) {
-        for prefix in paths {
-            if starts_with_segments(home_relative_lowered, prefix) {
-                return Some(category);
-            }
-        }
-    }
-    None
+    match_category_index(home_relative_lowered, category_paths).map(|index| &categories[index])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1054,5 +1418,95 @@ mod tests {
                 .flags
                 .stale
         );
+    }
+
+    #[test]
+    fn inherited_dir_context_matches_full_classify_index_across_boundaries() {
+        for (platform, home, paths) in [
+            (
+                "darwin",
+                "/Users/ada",
+                vec![
+                    ("/Users/ada/.npm/_cacache/sub", "blob.tmp"),
+                    ("/Users/ada/.npm", "Dropbox"),
+                    ("/Users/ada/.npm/OneDrive - Corp/sub", "blob.tmp"),
+                    ("/Users/ada/Library/CloudStorage", "file.tmp"),
+                    ("/Users/ada/Library/Caches/pip/http", "wheel.cache"),
+                    ("/Users/ada/Documents/sub", "note.tmp"),
+                    ("/Users/ada/Projects/app/node_modules", "index.js"),
+                    ("/Users/ada/Projects/Library/CloudStorage", "synced.bin"),
+                    ("/Users/ada/.npm", r"weird\..\name.tmp"),
+                    ("/System/Library", "Core.framework"),
+                ],
+            ),
+            (
+                "linux",
+                "/home/ada",
+                vec![
+                    ("/home/ada/.npm/sub", "blob.cache"),
+                    ("/home/ada/.cache/pip/http", "pkg.tmp"),
+                    ("/home/ada/Documents", "file.txt"),
+                    ("/home/ada/Dropbox (Work)/sub", "doc.log"),
+                    ("/var/lib/apt", "list.tmp"),
+                ],
+            ),
+            (
+                "win32",
+                r"C:\Users\Ada",
+                vec![
+                    (r"C:\Users\Ada\.npm\sub", "blob.tmp"),
+                    (r"C:\Users\Ada\AppData\Local\pip\Cache\sub", "wheel.cache"),
+                    (r"C:\Users\Ada\OneDrive - Acme\sub", "sheet.tmp"),
+                    (r"C:\Windows\Temp", "a.tmp"),
+                ],
+            ),
+        ] {
+            let cls = Classifier::new(home, platform, NOW, 90 * DAY as u64, LARGE);
+            let sep = if platform == "win32" { '\\' } else { '/' };
+            for (dir_path, file_name) in paths {
+                // Walk ancestor directories step by step via child_dir_context.
+                let mut current = String::new();
+                let mut ctx: Option<DirClassContext> = None;
+                let parts: Vec<&str> = dir_path
+                    .split(['/', '\\'])
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                for (idx, part) in parts.iter().enumerate() {
+                    if idx == 0 {
+                        if platform == "win32" {
+                            current.push_str(part);
+                        } else {
+                            current.push('/');
+                            current.push_str(part);
+                        }
+                        ctx = Some(cls.dir_context(&current));
+                    } else {
+                        current.push(sep);
+                        current.push_str(part);
+                        let parent = ctx.expect("parent ctx");
+                        ctx = Some(cls.child_dir_context(&parent, &current, part));
+                    }
+                    let current_ctx = ctx.expect("ctx");
+                    assert_eq!(
+                        cls.classify_directory_index(&current_ctx, 500 * LARGE),
+                        cls.classify_index(&current, 500 * LARGE, None, true),
+                        "dir mismatch on {platform} at {current}"
+                    );
+                }
+                let dir_ctx = ctx.expect("leaf dir ctx");
+                let full_file = format!("{dir_path}{sep}{file_name}");
+                for (bytes, mtime) in [
+                    (0_u64, Some(NOW as i64)),
+                    (12_u64, Some(NOW as i64 - 100 * DAY)),
+                    (LARGE, Some(NOW as i64 - 5 * DAY)),
+                ] {
+                    assert_eq!(
+                        cls.classify_index_in_dir(&dir_ctx, &full_file, file_name, bytes, mtime),
+                        cls.classify_index(&full_file, bytes, mtime, false),
+                        "file mismatch on {platform} at {full_file}"
+                    );
+                }
+            }
+        }
     }
 }
