@@ -20,8 +20,28 @@ use scan_commands::{
 };
 use settings_commands::{get_settings, get_system_info, save_settings};
 
+#[cfg(target_os = "macos")]
+fn raise_nofile_soft_limit() {
+    const TARGET_NOFILE: libc::rlim_t = 8192;
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return;
+    }
+    let desired = limit.rlim_max.min(TARGET_NOFILE);
+    if desired > limit.rlim_cur {
+        limit.rlim_cur = desired;
+        let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "macos")]
+    raise_nofile_soft_limit();
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())

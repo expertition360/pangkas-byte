@@ -2,12 +2,10 @@
 //!
 //! Engine rules 5–7 need mount awareness: exclude pseudo-filesystems always,
 //! exclude remote mounts by default, and label overlay/snapshot filesystems
-//! as estimates. Linux gets a real implementation by parsing `/proc/mounts`
-//! with nothing but std. macOS and Windows get an empty context in v0.1 —
-//! the cross-OS research marks their detection paths (Apple statfs via libc,
-//! `GetDriveTypeW`) as requiring platform crates that the build currently
-//! avoids. That limitation is honest: unknown context means "scan, do not
-//! estimate", never "silently skip".
+//! as estimates. Linux parses `/proc/mounts`, macOS queries mounted volumes via
+//! `getfsstat(MNT_NOWAIT)`, and Windows inspects logical drives with
+//! `GetLogicalDrives` + `GetDriveTypeW`. Unknown context always defaults to
+//! local storage rather than silently skipping paths.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -52,10 +50,82 @@ impl MountContext {
                 Err(_) => Self::empty(),
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            Self::from_macos_mounts()
+        }
+        #[cfg(windows)]
+        {
+            Self::from_windows_drives()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             Self::empty()
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn from_macos_mounts() -> Self {
+        use std::ffi::CStr;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        // MNT_NOWAIT never blocks on stale or unreachable network mounts.
+        let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+        if count <= 0 {
+            return Self::empty();
+        }
+        let capacity = usize::try_from(count).unwrap_or(0).saturating_add(8);
+        let mut entries: Vec<libc::statfs> = vec![unsafe { std::mem::zeroed() }; capacity];
+        let buf_bytes =
+            i32::try_from(capacity * std::mem::size_of::<libc::statfs>()).unwrap_or(i32::MAX);
+        let actual = unsafe { libc::getfsstat(entries.as_mut_ptr(), buf_bytes, libc::MNT_NOWAIT) };
+        if actual <= 0 {
+            return Self::empty();
+        }
+        let actual = usize::try_from(actual).unwrap_or(0).min(entries.len());
+        let mut mounts = BTreeMap::new();
+        for entry in &entries[..actual] {
+            let mount_cstr = unsafe { CStr::from_ptr(entry.f_mntonname.as_ptr()) };
+            let mount_bytes = mount_cstr.to_bytes();
+            if mount_bytes.is_empty() || mount_bytes[0] != b'/' {
+                continue;
+            }
+            let fstype_cstr = unsafe { CStr::from_ptr(entry.f_fstypename.as_ptr()) };
+            let fstype = fstype_cstr.to_string_lossy();
+            let is_local = (entry.f_flags & (libc::MNT_LOCAL as u32)) != 0;
+            let class = classify_macos_mount(&fstype, is_local);
+            let mount_path = PathBuf::from(std::ffi::OsStr::from_bytes(mount_bytes));
+            mounts.insert(mount_path, MountInfo { class });
+        }
+        Self { mounts }
+    }
+
+    #[cfg(windows)]
+    fn from_windows_drives() -> Self {
+        use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+        const DRIVE_REMOTE: u32 = 4;
+
+        let mask = unsafe { GetLogicalDrives() };
+        if mask == 0 {
+            return Self::empty();
+        }
+        let mut mounts = BTreeMap::new();
+        for idx in 0..26_u8 {
+            if (mask & (1_u32 << idx)) == 0 {
+                continue;
+            }
+            let letter = (b'A' + idx) as char;
+            let root = format!("{letter}:\\");
+            let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+            let drive_type = unsafe { GetDriveTypeW(wide.as_ptr()) };
+            let class = if drive_type == DRIVE_REMOTE {
+                FsClass::Remote
+            } else {
+                FsClass::Local
+            };
+            mounts.insert(PathBuf::from(root), MountInfo { class });
+        }
+        Self { mounts }
     }
 
     /// Parse `/proc/mounts` content. Exposed for tests on every platform:
@@ -129,16 +199,27 @@ impl MountContext {
 /// recorded name rather than guessed into exclusion.
 fn classify_fstype(fs_type: &str) -> (FsClass, bool) {
     match fs_type {
-        "nfs" | "nfs4" | "cifs" | "smbfs" | "sshfs" | "ncpfs" | "afs" | "ceph" | "glusterfs" => {
-            (FsClass::Remote, true)
-        }
-        "proc" | "sysfs" | "devtmpfs" | "devpts" | "securityfs" | "debugfs" | "tracefs"
-        | "configfs" | "fusectl" | "pstore" | "bpf" | "autofs" | "hugetlbfs" | "mqueue"
-        | "binfmt_misc" | "efivarfs" | "cgroup" | "cgroup2" | "rpc_pipefs" | "selinuxfs"
-        | "systemd-1" => (FsClass::Pseudo, true),
-        "overlay" | "btrfs" | "zfs" => (FsClass::Estimate, true),
+        "nfs" | "nfs4" | "cifs" | "smbfs" | "sshfs" | "ncpfs" | "afs" | "ceph" | "glusterfs"
+        | "afpfs" | "webdav" | "ftp" => (FsClass::Remote, true),
+        "proc" | "sysfs" | "devtmpfs" | "devpts" | "devfs" | "volfs" | "fdesc" | "securityfs"
+        | "debugfs" | "tracefs" | "configfs" | "fusectl" | "pstore" | "bpf" | "autofs"
+        | "hugetlbfs" | "mqueue" | "binfmt_misc" | "efivarfs" | "cgroup" | "cgroup2"
+        | "rpc_pipefs" | "selinuxfs" | "systemd-1" => (FsClass::Pseudo, true),
+        "overlay" | "btrfs" | "zfs" | "nullfs" => (FsClass::Estimate, true),
         _ => (FsClass::Local, false),
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn classify_macos_mount(fs_type: &str, is_local: bool) -> FsClass {
+    let (class, recognized) = classify_fstype(fs_type);
+    if recognized {
+        return class;
+    }
+    if !is_local {
+        return FsClass::Remote;
+    }
+    FsClass::Local
 }
 
 /// `/proc/mounts` escapes spaces, tabs, newlines and backslashes in octal.
@@ -227,5 +308,22 @@ overlay /var/lib/docker overlay rw 0 0
         let ctx = MountContext::empty();
         assert!(!ctx.is_excluded(Path::new("/")));
         assert!(!ctx.is_estimate(Path::new("/")));
+    }
+
+    #[test]
+    fn macos_mount_classifier_handles_pseudo_and_nonlocal_flags() {
+        assert_eq!(classify_macos_mount("apfs", true), FsClass::Local);
+        assert_eq!(classify_macos_mount("devfs", true), FsClass::Pseudo);
+        assert_eq!(classify_macos_mount("autofs", false), FsClass::Pseudo);
+        assert_eq!(classify_macos_mount("smbfs", false), FsClass::Remote);
+        assert_eq!(classify_macos_mount("customnet", false), FsClass::Remote);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_system_mounts_detect_local_root_and_pseudo_dev() {
+        let ctx = MountContext::for_current_system();
+        assert!(!ctx.is_excluded(Path::new("/")));
+        assert!(ctx.is_excluded(Path::new("/dev")));
     }
 }

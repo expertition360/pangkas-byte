@@ -18,13 +18,19 @@
 //! parallelization work.
 
 use super::authority::{metadata_identity_from_metadata, MetadataIdentity};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use super::authority::{MetadataKind, ObjectIdentity};
 use super::model::{FileNode, GapStatus};
+use std::collections::VecDeque;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+/// Maximum entries buffered from one directory before yielding so 99.9% of
+/// directories close their OS directory handle before recursion while huge
+/// flat folders remain strictly bounded in RAM.
+const MAX_BUFFERED_DIRECTORY_ENTRIES: usize = 1024;
 
 /// Everything known about one non-directory entry after `symlink_metadata`.
 #[derive(Debug, Clone)]
@@ -119,54 +125,421 @@ pub(crate) enum DirectoryObservation {
     Error { path: PathBuf, error: io::Error },
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(windows)))]
 mod directory_reader {
     use super::*;
 
     pub(crate) struct DirectoryReader {
         parent: PathBuf,
-        entries: fs::ReadDir,
+        entries: Option<fs::ReadDir>,
+        buffered: VecDeque<DirectoryObservation>,
     }
 
     impl DirectoryReader {
         pub(crate) fn open(path: &Path) -> io::Result<Self> {
-            Ok(Self {
+            let mut reader = Self {
                 parent: path.to_path_buf(),
-                entries: fs::read_dir(path)?,
-            })
+                entries: Some(fs::read_dir(path)?),
+                buffered: VecDeque::new(),
+            };
+            reader.refill();
+            Ok(reader)
         }
 
         pub(crate) fn next(&mut self) -> Option<DirectoryObservation> {
-            match self.entries.next()? {
-                Ok(entry) => {
-                    let path = entry.path();
-                    // On Windows, `DirEntry::metadata()` comes from the parent
-                    // directory's `WIN32_FIND_DATA` cache, whose timestamps can
-                    // lag behind the entry's authoritative MFT metadata read by
-                    // `fs::symlink_metadata()` during pre-deletion validation.
-                    #[cfg(windows)]
-                    let metadata = fs::symlink_metadata(&path);
-                    #[cfg(not(windows))]
-                    let metadata = entry.metadata();
-                    match metadata {
-                        Ok(metadata) => Some(DirectoryObservation::Entry(
-                            file_info_from_owned_meta(path, &metadata),
-                        )),
-                        Err(error) => Some(DirectoryObservation::Error { path, error }),
+            if self.buffered.is_empty() {
+                self.refill();
+            }
+            self.buffered.pop_front()
+        }
+
+        fn refill(&mut self) {
+            let Some(entries) = self.entries.as_mut() else {
+                return;
+            };
+            while self.buffered.len() < MAX_BUFFERED_DIRECTORY_ENTRIES {
+                match entries.next() {
+                    Some(Ok(entry)) => {
+                        let path = entry.path();
+                        match entry.metadata() {
+                            Ok(metadata) => self.buffered.push_back(DirectoryObservation::Entry(
+                                file_info_from_owned_meta(path, &metadata),
+                            )),
+                            Err(error) => self
+                                .buffered
+                                .push_back(DirectoryObservation::Error { path, error }),
+                        }
+                    }
+                    Some(Err(error)) => self.buffered.push_back(DirectoryObservation::Error {
+                        path: self.parent.join("<unreadable>"),
+                        error,
+                    }),
+                    None => {
+                        // Drop the directory handle immediately so deep DFS
+                        // stacks never accumulate open file descriptors.
+                        self.entries = None;
+                        break;
                     }
                 }
-                Err(error) => Some(DirectoryObservation::Error {
-                    path: self.parent.join("<unreadable>"),
-                    error,
-                }),
             }
         }
+    }
+}
+
+#[cfg(windows)]
+mod directory_reader {
+    use super::*;
+    use std::cell::RefCell;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FileIdExtdDirectoryInfo, FileIdInfo, GetFileInformationByHandleEx,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+
+    const BULK_BUFFER_WORDS: usize = (64 * 1024) / std::mem::size_of::<u64>();
+    const ERROR_NO_MORE_FILES: i32 = 18;
+    const WINDOWS_TICKS_PER_SEC: i64 = 10_000_000;
+    const WINDOWS_TO_UNIX_EPOCH_SECS: i64 = 11_644_473_600;
+
+    thread_local! {
+        static WINDOWS_BULK_SCRATCH: RefCell<Vec<u64>> =
+            RefCell::new(vec![0_u64; BULK_BUFFER_WORDS]);
+    }
+
+    pub(crate) struct DirectoryReader {
+        parent: PathBuf,
+        mode: ReaderMode,
+    }
+
+    enum ReaderMode {
+        Bulk(BulkReader),
+        Standard {
+            entries: Option<fs::ReadDir>,
+            buffered: VecDeque<DirectoryObservation>,
+        },
+    }
+
+    struct OwnedHandle(HANDLE);
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if self.0 != INVALID_HANDLE_VALUE && !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct BulkReader {
+        handle: Option<OwnedHandle>,
+        volume_serial: u64,
+        buffered: VecDeque<DirectoryObservation>,
+        returned_any: bool,
+        finished: bool,
+    }
+
+    impl DirectoryReader {
+        pub(crate) fn open(path: &Path) -> io::Result<Self> {
+            match BulkReader::open(path) {
+                Ok(mut bulk) => {
+                    let parent = path.to_path_buf();
+                    match bulk.refill(&parent) {
+                        Ok(()) => Ok(Self {
+                            parent,
+                            mode: ReaderMode::Bulk(bulk),
+                        }),
+                        Err(_) if !bulk.returned_any => Self::open_standard(parent),
+                        Err(error) => {
+                            bulk.handle = None;
+                            bulk.finished = true;
+                            bulk.buffered.push_back(DirectoryObservation::Error {
+                                path: parent.join("<unreadable>"),
+                                error,
+                            });
+                            Ok(Self {
+                                parent,
+                                mode: ReaderMode::Bulk(bulk),
+                            })
+                        }
+                    }
+                }
+                Err(_) => Self::open_standard(path.to_path_buf()),
+            }
+        }
+
+        fn open_standard(parent: PathBuf) -> io::Result<Self> {
+            let mode = entries_from_path(&parent)?;
+            let mut reader = Self { parent, mode };
+            reader.refill_standard();
+            Ok(reader)
+        }
+
+        pub(crate) fn next(&mut self) -> Option<DirectoryObservation> {
+            match &mut self.mode {
+                ReaderMode::Standard { .. } => {
+                    self.refill_standard_if_empty();
+                    match &mut self.mode {
+                        ReaderMode::Standard { buffered, .. } => buffered.pop_front(),
+                        ReaderMode::Bulk(_) => unreachable!(),
+                    }
+                }
+                ReaderMode::Bulk(reader) => {
+                    if let Some(obs) = reader.buffered.pop_front() {
+                        return Some(obs);
+                    }
+                    if reader.finished {
+                        return None;
+                    }
+                    match reader.refill(&self.parent) {
+                        Ok(()) => reader.buffered.pop_front(),
+                        Err(error) => {
+                            reader.handle = None;
+                            reader.finished = true;
+                            Some(DirectoryObservation::Error {
+                                path: self.parent.join("<unreadable>"),
+                                error,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+
+        fn refill_standard_if_empty(&mut self) {
+            if matches!(&self.mode, ReaderMode::Standard { buffered, .. } if buffered.is_empty()) {
+                self.refill_standard();
+            }
+        }
+
+        fn refill_standard(&mut self) {
+            let ReaderMode::Standard { entries, buffered } = &mut self.mode else {
+                return;
+            };
+            let Some(read_dir) = entries.as_mut() else {
+                return;
+            };
+            while buffered.len() < MAX_BUFFERED_DIRECTORY_ENTRIES {
+                match read_dir.next() {
+                    Some(Ok(entry)) => {
+                        let path = entry.path();
+                        match fs::symlink_metadata(&path) {
+                            Ok(metadata) => buffered.push_back(DirectoryObservation::Entry(
+                                file_info_from_owned_meta(path, &metadata),
+                            )),
+                            Err(error) => {
+                                buffered.push_back(DirectoryObservation::Error { path, error });
+                            }
+                        }
+                    }
+                    Some(Err(error)) => buffered.push_back(DirectoryObservation::Error {
+                        path: self.parent.join("<unreadable>"),
+                        error,
+                    }),
+                    None => {
+                        *entries = None;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn entries_from_path(path: &Path) -> io::Result<ReaderMode> {
+        Ok(ReaderMode::Standard {
+            entries: Some(fs::read_dir(path)?),
+            buffered: VecDeque::new(),
+        })
+    }
+
+    impl BulkReader {
+        fn open(path: &Path) -> io::Result<Self> {
+            let wide: Vec<u16> = path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let raw = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS,
+                    std::ptr::null_mut(),
+                )
+            };
+            if raw == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            let handle = OwnedHandle(raw);
+            let mut id_info = FILE_ID_INFO::default();
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    handle.0,
+                    FileIdInfo,
+                    (&mut id_info as *mut FILE_ID_INFO).cast(),
+                    std::mem::size_of::<FILE_ID_INFO>() as u32,
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self {
+                handle: Some(handle),
+                volume_serial: id_info.VolumeSerialNumber,
+                buffered: VecDeque::new(),
+                returned_any: false,
+                finished: false,
+            })
+        }
+
+        fn refill(&mut self, parent: &Path) -> io::Result<()> {
+            while !self.finished && self.buffered.len() < MAX_BUFFERED_DIRECTORY_ENTRIES {
+                let Some(handle) = self.handle.as_ref() else {
+                    self.finished = true;
+                    break;
+                };
+                let status = WINDOWS_BULK_SCRATCH.with(|cell| {
+                    let mut scratch = cell.borrow_mut();
+                    let byte_len = scratch.len() * std::mem::size_of::<u64>();
+                    let ok = unsafe {
+                        GetFileInformationByHandleEx(
+                            handle.0,
+                            FileIdExtdDirectoryInfo,
+                            scratch.as_mut_ptr().cast(),
+                            byte_len as u32,
+                        )
+                    };
+                    if ok == 0 {
+                        let error = io::Error::last_os_error();
+                        if error.raw_os_error() == Some(ERROR_NO_MORE_FILES) {
+                            return Ok(false);
+                        }
+                        return Err(error);
+                    }
+                    let bytes: &[u8] = unsafe {
+                        std::slice::from_raw_parts(scratch.as_ptr().cast::<u8>(), byte_len)
+                    };
+                    parse_windows_bulk_buffer(
+                        parent,
+                        self.volume_serial,
+                        bytes,
+                        &mut self.buffered,
+                    )?;
+                    Ok(true)
+                })?;
+                if !status {
+                    self.handle = None;
+                    self.finished = true;
+                    break;
+                }
+                self.returned_any = true;
+            }
+            Ok(())
+        }
+    }
+
+    fn parse_windows_bulk_buffer(
+        parent: &Path,
+        volume_serial: u64,
+        bytes: &[u8],
+        out: &mut VecDeque<DirectoryObservation>,
+    ) -> io::Result<()> {
+        let mut offset = 0_usize;
+        let header_size = std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileName);
+        loop {
+            if offset + header_size > bytes.len() {
+                return Err(io::Error::other("truncated Windows bulk directory entry"));
+            }
+            let entry = unsafe {
+                std::ptr::read_unaligned(bytes.as_ptr().add(offset).cast::<FILE_ID_EXTD_DIR_INFO>())
+            };
+            let name_bytes = entry.FileNameLength as usize;
+            let name_start = offset + header_size;
+            let name_end = name_start
+                .checked_add(name_bytes)
+                .ok_or_else(|| io::Error::other("Windows bulk filename overflow"))?;
+            if name_end > bytes.len() || !name_bytes.is_multiple_of(2) {
+                return Err(io::Error::other("invalid Windows bulk filename length"));
+            }
+            let u16_count = name_bytes / 2;
+            let mut wide_name = Vec::with_capacity(u16_count);
+            for chunk in bytes[name_start..name_end].chunks_exact(2) {
+                wide_name.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+            let is_dot = wide_name.as_slice() == [b'.' as u16]
+                || wide_name.as_slice() == [b'.' as u16, b'.' as u16];
+            if !is_dot && !wide_name.is_empty() {
+                let path = parent.join(OsString::from_wide(&wide_name));
+                if entry.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    // Fall back to symlink_metadata for reparse points so
+                    // junctions, symlinks, and cloud tags match authority.rs.
+                    match read_file_info(&path) {
+                        Ok(info) => out.push_back(DirectoryObservation::Entry(info)),
+                        Err(error) => out.push_back(DirectoryObservation::Error { path, error }),
+                    }
+                } else {
+                    let is_dir = (entry.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                    let logical_bytes = u64::try_from(entry.EndOfFile).unwrap_or(0);
+                    let allocated_bytes = Some(u64::try_from(entry.AllocationSize).unwrap_or(0));
+                    let modified_epoch = filetime_to_unix_epoch(entry.LastWriteTime);
+                    let accessed_epoch = Some(filetime_to_unix_epoch(entry.LastAccessTime));
+                    let kind = if is_dir {
+                        MetadataKind::Dir
+                    } else {
+                        MetadataKind::File
+                    };
+                    out.push_back(DirectoryObservation::Entry(FileInfo {
+                        path,
+                        logical_bytes,
+                        allocated_bytes,
+                        modified_epoch,
+                        accessed_epoch,
+                        is_symlink: false,
+                        is_dir,
+                        hardlink_count: None,
+                        object_identity: None,
+                        metadata_identity: MetadataIdentity {
+                            kind,
+                            metadata_bytes: logical_bytes,
+                            modified: (entry.LastWriteTime, 0),
+                            changed_or_created: (
+                                entry.CreationTime,
+                                i64::from(entry.FileAttributes),
+                            ),
+                            object: Some(ObjectIdentity::Windows {
+                                volume_serial,
+                                file_id: entry.FileId.Identifier,
+                            }),
+                        },
+                    }));
+                }
+            }
+            if entry.NextEntryOffset == 0 {
+                break;
+            }
+            offset = offset
+                .checked_add(entry.NextEntryOffset as usize)
+                .ok_or_else(|| io::Error::other("Windows bulk next offset overflow"))?;
+        }
+        Ok(())
+    }
+
+    fn filetime_to_unix_epoch(filetime: i64) -> i64 {
+        ((filetime / WINDOWS_TICKS_PER_SEC) - WINDOWS_TO_UNIX_EPOCH_SECS).max(0)
     }
 }
 
 #[cfg(target_os = "macos")]
 mod directory_reader {
     use super::*;
+    use std::cell::RefCell;
     use std::ffi::OsStr;
     use std::fs::File;
     use std::os::fd::AsRawFd as _;
@@ -191,6 +564,13 @@ mod directory_reader {
     const REQUIRED_FILE: u32 =
         libc::ATTR_FILE_LINKCOUNT | libc::ATTR_FILE_ALLOCSIZE | libc::ATTR_FILE_DATALENGTH;
 
+    // One reusable 64 KiB scratch buffer per worker thread avoids allocating
+    // and zeroing 64 KiB on every opened directory.
+    thread_local! {
+        static MACOS_BULK_SCRATCH: RefCell<Vec<u8>> =
+            RefCell::new(vec![0_u8; BULK_BUFFER_BYTES]);
+    }
+
     pub(crate) struct DirectoryReader {
         parent: PathBuf,
         mode: ReaderMode,
@@ -198,78 +578,141 @@ mod directory_reader {
 
     enum ReaderMode {
         Bulk(BulkReader),
-        Standard(fs::ReadDir),
+        Standard {
+            entries: Option<fs::ReadDir>,
+            buffered: VecDeque<DirectoryObservation>,
+        },
     }
 
     struct BulkReader {
-        directory: File,
+        directory: Option<File>,
         attributes: libc::attrlist,
-        buffer: Vec<u8>,
-        record_offset: usize,
-        records_remaining: usize,
+        buffered: VecDeque<DirectoryObservation>,
         returned_any: bool,
         finished: bool,
     }
 
     impl DirectoryReader {
         pub(crate) fn open(path: &Path) -> io::Result<Self> {
-            Ok(Self {
-                parent: path.to_path_buf(),
-                mode: ReaderMode::Bulk(BulkReader::open(path)?),
-            })
+            let parent = path.to_path_buf();
+            let mut bulk = BulkReader::open(path)?;
+            match bulk.refill(&parent) {
+                Ok(()) => Ok(Self {
+                    parent,
+                    mode: ReaderMode::Bulk(bulk),
+                }),
+                Err(error) if !bulk.returned_any => {
+                    // Network and synthetic filesystems may not support
+                    // bulk attributes. Restart with the exact standard
+                    // no-follow path before exposing any entry.
+                    match fs::read_dir(&parent) {
+                        Ok(entries) => {
+                            let mut reader = Self {
+                                parent,
+                                mode: ReaderMode::Standard {
+                                    entries: Some(entries),
+                                    buffered: VecDeque::new(),
+                                },
+                            };
+                            reader.refill_standard();
+                            Ok(reader)
+                        }
+                        Err(fallback_error) => {
+                            bulk.directory = None;
+                            bulk.finished = true;
+                            bulk.buffered.push_back(DirectoryObservation::Error {
+                                path: parent.join("<unreadable>"),
+                                error: io::Error::new(
+                                    fallback_error.kind(),
+                                    format!(
+                                        "bulk listing failed ({error}); standard listing failed ({fallback_error})"
+                                    ),
+                                ),
+                            });
+                            Ok(Self {
+                                parent,
+                                mode: ReaderMode::Bulk(bulk),
+                            })
+                        }
+                    }
+                }
+                Err(error) => {
+                    bulk.directory = None;
+                    bulk.finished = true;
+                    bulk.buffered.push_back(DirectoryObservation::Error {
+                        path: parent.join("<unreadable>"),
+                        error,
+                    });
+                    Ok(Self {
+                        parent,
+                        mode: ReaderMode::Bulk(bulk),
+                    })
+                }
+            }
         }
 
         pub(crate) fn next(&mut self) -> Option<DirectoryObservation> {
-            loop {
-                match &mut self.mode {
-                    ReaderMode::Standard(entries) => {
-                        return match entries.next()? {
-                            Ok(entry) => {
-                                let path = entry.path();
-                                match entry.metadata() {
-                                    Ok(metadata) => Some(DirectoryObservation::Entry(
-                                        file_info_from_owned_meta(path, &metadata),
-                                    )),
-                                    Err(error) => Some(DirectoryObservation::Error { path, error }),
-                                }
-                            }
-                            Err(error) => Some(DirectoryObservation::Error {
-                                path: self.parent.join("<unreadable>"),
-                                error,
-                            }),
-                        };
+            match &mut self.mode {
+                ReaderMode::Standard { .. } => {
+                    if matches!(&self.mode, ReaderMode::Standard { buffered, .. } if buffered.is_empty())
+                    {
+                        self.refill_standard();
                     }
-                    ReaderMode::Bulk(reader) => match reader.next(&self.parent) {
-                        Ok(Some(observation)) => return Some(observation),
-                        Ok(None) => return None,
-                        Err(error) if !reader.returned_any => {
-                            // Network and synthetic filesystems may not support
-                            // bulk attributes. Restart with the exact standard
-                            // no-follow path before exposing any entry.
-                            match fs::read_dir(&self.parent) {
-                                Ok(entries) => self.mode = ReaderMode::Standard(entries),
-                                Err(fallback_error) => {
-                                    reader.finished = true;
-                                    return Some(DirectoryObservation::Error {
-                                        path: self.parent.join("<unreadable>"),
-                                        error: io::Error::new(
-                                            fallback_error.kind(),
-                                            format!(
-                                                "bulk listing failed ({error}); standard listing failed ({fallback_error})"
-                                            ),
-                                        ),
-                                    });
-                                }
-                            }
-                        }
+                    match &mut self.mode {
+                        ReaderMode::Standard { buffered, .. } => buffered.pop_front(),
+                        ReaderMode::Bulk(_) => unreachable!(),
+                    }
+                }
+                ReaderMode::Bulk(reader) => {
+                    if let Some(obs) = reader.buffered.pop_front() {
+                        return Some(obs);
+                    }
+                    if reader.finished {
+                        return None;
+                    }
+                    match reader.refill(&self.parent) {
+                        Ok(()) => reader.buffered.pop_front(),
                         Err(error) => {
+                            reader.directory = None;
                             reader.finished = true;
-                            return Some(DirectoryObservation::Error {
+                            Some(DirectoryObservation::Error {
                                 path: self.parent.join("<unreadable>"),
                                 error,
-                            });
+                            })
                         }
-                    },
+                    }
+                }
+            }
+        }
+
+        fn refill_standard(&mut self) {
+            let ReaderMode::Standard { entries, buffered } = &mut self.mode else {
+                return;
+            };
+            let Some(read_dir) = entries.as_mut() else {
+                return;
+            };
+            while buffered.len() < MAX_BUFFERED_DIRECTORY_ENTRIES {
+                match read_dir.next() {
+                    Some(Ok(entry)) => {
+                        let path = entry.path();
+                        match entry.metadata() {
+                            Ok(metadata) => buffered.push_back(DirectoryObservation::Entry(
+                                file_info_from_owned_meta(path, &metadata),
+                            )),
+                            Err(error) => {
+                                buffered.push_back(DirectoryObservation::Error { path, error });
+                            }
+                        }
+                    }
+                    Some(Err(error)) => buffered.push_back(DirectoryObservation::Error {
+                        path: self.parent.join("<unreadable>"),
+                        error,
+                    }),
+                    None => {
+                        *entries = None;
+                        break;
+                    }
                 }
             }
         }
@@ -279,7 +722,7 @@ mod directory_reader {
         fn open(path: &Path) -> io::Result<Self> {
             let directory = File::open(path)?;
             Ok(Self {
-                directory,
+                directory: Some(directory),
                 attributes: libc::attrlist {
                     bitmapcount: libc::ATTR_BIT_MAP_COUNT,
                     reserved: 0,
@@ -289,50 +732,63 @@ mod directory_reader {
                     fileattr: REQUIRED_FILE,
                     forkattr: 0,
                 },
-                buffer: vec![0; BULK_BUFFER_BYTES],
-                record_offset: 0,
-                records_remaining: 0,
+                buffered: VecDeque::new(),
                 returned_any: false,
                 finished: false,
             })
         }
 
-        fn next(&mut self, parent: &Path) -> io::Result<Option<DirectoryObservation>> {
-            if self.records_remaining == 0 {
-                if self.finished {
-                    return Ok(None);
-                }
-                let count = unsafe {
-                    // SAFETY: the directory fd and both writable buffers stay
-                    // alive for the call. attrlist is fully initialized, and
-                    // the kernel receives the exact Vec capacity as its bound.
-                    // Pass options = 0 so omitted attributes are not padded
-                    // into the record buffer and stay aligned with returned_attrs.
-                    libc::getattrlistbulk(
-                        self.directory.as_raw_fd(),
-                        (&mut self.attributes as *mut libc::attrlist).cast(),
-                        self.buffer.as_mut_ptr().cast(),
-                        self.buffer.len(),
-                        0,
-                    )
-                };
-                if count < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                if count == 0 {
+        fn refill(&mut self, parent: &Path) -> io::Result<()> {
+            while !self.finished && self.buffered.len() < MAX_BUFFERED_DIRECTORY_ENTRIES {
+                let Some(directory) = self.directory.as_ref() else {
                     self.finished = true;
-                    return Ok(None);
+                    break;
+                };
+                let fd = directory.as_raw_fd();
+                let attributes = &mut self.attributes;
+                let buffered = &mut self.buffered;
+                let count = MACOS_BULK_SCRATCH.with(|cell| {
+                    let mut buffer = cell.borrow_mut();
+                    let count = unsafe {
+                        // SAFETY: the directory fd and both writable buffers stay
+                        // alive for the call. attrlist is fully initialized, and
+                        // the kernel receives the exact Vec length as its bound.
+                        // Pass options = 0 so omitted attributes are not padded
+                        // into the record buffer and stay aligned with returned_attrs.
+                        libc::getattrlistbulk(
+                            fd,
+                            (attributes as *mut libc::attrlist).cast(),
+                            buffer.as_mut_ptr().cast(),
+                            buffer.len(),
+                            0,
+                        )
+                    };
+                    if count < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if count == 0 {
+                        return Ok(0_usize);
+                    }
+                    let count = usize::try_from(count)
+                        .map_err(|_| io::Error::other("negative bulk entry count"))?;
+                    let mut offset = 0_usize;
+                    for _ in 0..count {
+                        let (record, next_offset) = record_at(&buffer, offset)?;
+                        offset = next_offset;
+                        buffered.push_back(parse_record(parent, record)?);
+                    }
+                    Ok(count)
+                })?;
+                if count == 0 {
+                    // Close the directory fd immediately once EOF is reached so
+                    // deep DFS stacks never hold open directory descriptors.
+                    self.directory = None;
+                    self.finished = true;
+                    break;
                 }
-                self.record_offset = 0;
-                self.records_remaining = usize::try_from(count)
-                    .map_err(|_| io::Error::other("negative bulk entry count"))?;
+                self.returned_any = true;
             }
-
-            let (record, next_offset) = record_at(&self.buffer, self.record_offset)?;
-            self.record_offset = next_offset;
-            self.records_remaining -= 1;
-            self.returned_any = true;
-            parse_record(parent, record).map(Some)
+            Ok(())
         }
     }
 
