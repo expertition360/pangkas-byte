@@ -1,0 +1,32 @@
+---
+title: Pangkas Byte
+description: Local-only desktop disk usage analyzer and safe cleanup utility for macOS, Linux, and Windows.
+template: splash
+hero:
+  tagline: Inspect disk usage locally, review every verdict with evidence, clean to Trash first, and restore in one click.
+  actions:
+    - text: Getting started
+      link: /getting-started/
+      icon: right-arrow
+      variant: primary
+    - text: Architecture
+      link: /architecture/
+      icon: open-book
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components'
+
+<CardGrid>
+  <Card title="Fast local scanning" icon="laptop">
+    A parallel Rust walker indexes folders and volumes directly into a bounded
+    local SQLite store without uploading file metadata.
+  </Card>
+  <Card title="Evidence-first cleanup" icon="approve-check">
+    Every item carries a full scoring receipt, category deletion cost, and
+    protected-zone checks before you confirm any batch.
+  </Card>
+  <Card title="Trash-first restore" icon="seti:rust">
+    Cleanups move items to your operating system Trash by default with a local
+    deletion manifest for one-click restore.
+  </Card>
+</CardGrid>

@@ -1,0 +1,81 @@
+[package]
+name = "pangkas-byte"
+version = "0.1.0"
+description = "Pangkas Byte local disk analyzer and safe cleanup desktop application"
+authors = ["Pangkas Byte Contributors"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/expertition360/pangkas-byte"
+readme = "../README.md"
+rust-version = "1.90"
+edition = "2021"
+
+[lib]
+name = "pangkas_byte_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+base64 = "0.23.1"
+dunce = "1"
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "cache"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sysinfo = "0.40.4"
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2.8.4"
+trash = "5.4.0"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-single-instance = "2.5.5"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "NSArray",
+  "NSData",
+  "NSError",
+  "NSFileManager",
+  "NSPathUtilities",
+  "NSString",
+  "NSURL",
+] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_System_Com",
+  "Win32_System_SystemServices",
+  "Win32_UI_Shell",
+] }
+windows-core = "0.62"
+windows-sys = { version = "0.61.2", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Com",
+  "Win32_System_Registry",
+  "Win32_UI_Shell",
+] }
+
+[dev-dependencies]
+proptest = "1.12.0"
+# The query-scope regression tests count SQLite VM steps.
+rusqlite = { version = "0.43.0", default-features = false, features = [
+  "bundled",
+  "cache",
+  "hooks",
+] }
+tempfile = "3.27.0"
+
+# Whole-disk scans walk millions of entries; unoptimized debug builds are
+# 10–50× slower, making `desktop:dev` appear frozen. Opt-level 1 gives
+# near-release traversal speed while keeping fast compile times.
+[profile.dev]
+opt-level = 1
