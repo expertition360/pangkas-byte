@@ -9,6 +9,50 @@ for macOS, Linux, and Windows.
   <img alt="Pangkas Byte Explorer treegrid paired with the concentric Rings Chart" src="docs/screenshots/explorer-rings-light.png" />
 </picture>
 
+## Install
+
+Prebuilt release packages and `SHA256SUMS.txt` checksums are published on
+[GitHub Releases](https://github.com/expertition360/pangkas-byte/releases).
+Beta builds are currently **unsigned** (no Apple Developer ID or Windows code
+signing certificate yet).
+
+### macOS
+
+1. Download the universal `.dmg` (`Pangkas-Byte_*_universal.dmg`) from GitHub
+   Releases and drag **Pangkas Byte.app** into `/Applications`.
+2. Because beta builds are unsigned, macOS may quarantine browser downloads.
+   Inspect the SHA-256 checksum against `SHA256SUMS.txt`, then remove the
+   quarantine attribute if macOS blocks launch:
+
+   ```sh
+   xattr -dr com.apple.quarantine "/Applications/Pangkas Byte.app"
+   ```
+
+3. **Full Disk Access**: To scan protected directories such as `~/Library` or
+   whole disks without unreadable gaps, open **System Settings -> Privacy &
+   Security -> Full Disk Access**, add **Pangkas Byte**, and reopen the app.
+
+### Windows
+
+1. Download the NSIS installer (`Pangkas-Byte_*_x64-setup.exe`) from GitHub
+   Releases and verify its SHA-256 checksum against `SHA256SUMS.txt`.
+2. Because beta builds are unsigned, Windows SmartScreen may show a warning.
+   Choose **More info -> Run anyway** after verifying the checksum.
+
+### Linux
+
+Download either the `.AppImage` or `.deb` package from GitHub Releases and
+verify its SHA-256 checksum against `SHA256SUMS.txt`:
+
+```sh
+# AppImage
+chmod +x Pangkas-Byte_*.AppImage
+./Pangkas-Byte_*.AppImage
+
+# Debian / Ubuntu
+sudo apt install ./Pangkas-Byte_*.deb
+```
+
 ## Screenshots
 
 ### Safe to Clean Across All Pages
@@ -314,50 +358,6 @@ flowchart TD
   ambiguity appears (more than `256` paths, store clock drift beyond `1` hour,
   hardlinks, changed runtime overrides or running owners, partial failures, or
   mount/incomplete coverage), it rolls back cleanly and triggers a full rescan.
-
-## Install
-
-Prebuilt release packages and `SHA256SUMS.txt` checksums are published on
-[GitHub Releases](https://github.com/expertition360/pangkas-byte/releases).
-Beta builds are currently **unsigned** (no Apple Developer ID or Windows code
-signing certificate yet).
-
-### macOS
-
-1. Download the universal `.dmg` (`Pangkas-Byte_*_universal.dmg`) from GitHub
-   Releases and drag **Pangkas Byte.app** into `/Applications`.
-2. Because beta builds are unsigned, macOS may quarantine browser downloads.
-   Inspect the SHA-256 checksum against `SHA256SUMS.txt`, then remove the
-   quarantine attribute if macOS blocks launch:
-
-   ```sh
-   xattr -dr com.apple.quarantine "/Applications/Pangkas Byte.app"
-   ```
-
-3. **Full Disk Access**: To scan protected directories such as `~/Library` or
-   whole disks without unreadable gaps, open **System Settings -> Privacy &
-   Security -> Full Disk Access**, add **Pangkas Byte**, and reopen the app.
-
-### Windows
-
-1. Download the NSIS installer (`Pangkas-Byte_*_x64-setup.exe`) from GitHub
-   Releases and verify its SHA-256 checksum against `SHA256SUMS.txt`.
-2. Because beta builds are unsigned, Windows SmartScreen may show a warning.
-   Choose **More info -> Run anyway** after verifying the checksum.
-
-### Linux
-
-Download either the `.AppImage` or `.deb` package from GitHub Releases and
-verify its SHA-256 checksum against `SHA256SUMS.txt`:
-
-```sh
-# AppImage
-chmod +x Pangkas-Byte_*.AppImage
-./Pangkas-Byte_*.AppImage
-
-# Debian / Ubuntu
-sudo apt install ./Pangkas-Byte_*.deb
-```
 
 ## Build From Source
 
