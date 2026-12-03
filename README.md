@@ -53,6 +53,15 @@ chmod +x Pangkas-Byte_*.AppImage
 sudo apt install ./Pangkas-Byte_*.deb
 ```
 
+## Usage Video
+
+Walk through a local scan, scoring receipt check, **Safe to clean** selection,
+**Rings** to **Treemap** chart toggle, and Trash-first cleanup in 19 seconds.
+
+[![Pangkas Byte 16:9 usage video preview](docs/media/pangkas-byte-usage-preview.gif)](docs/media/pangkas-byte-usage.mp4)
+
+[Watch the full 1080p usage video with audio (MP4)](docs/media/pangkas-byte-usage.mp4)
+
 ## Screenshots
 
 ### Safe to Clean Across All Pages

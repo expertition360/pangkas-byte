@@ -4,6 +4,8 @@
 *.jpg binary
 *.jpeg binary
 *.webp binary
+*.gif binary
+*.mp4 binary
 *.ico binary
 *.icns binary
 *.woff2 binary
