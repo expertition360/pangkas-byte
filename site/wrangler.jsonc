@@ -1,0 +1,15 @@
+{
+  "$schema": "https://raw.githubusercontent.com/cloudflare/workers-sdk/main/packages/wrangler/config-schema.json",
+  "name": "pangkasbyte",
+  "compatibility_date": "2026-11-20",
+  "assets": {
+    "directory": "./public",
+    "not_found_handling": "404-page",
+  },
+  "routes": [
+    {
+      "pattern": "pangkasbyte.expertition360.com",
+      "custom_domain": true,
+    },
+  ],
+}

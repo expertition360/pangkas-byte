@@ -1,0 +1,924 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pangkas Byte | Local Disk Usage Analyzer and Safe Cleanup</title>
+    <meta
+      name="description"
+      content="Open-source, local-only disk usage analyzer and safe cleanup desktop utility for macOS, Linux, and Windows. Parallel Rust scanner, Rings and Treemap charts, explainable receipts, and Trash-first restore."
+    />
+    <link rel="canonical" href="https://pangkasbyte.expertition360.com/" />
+    <link rel="icon" type="image/png" href="/assets/brand/favicon.png" />
+
+    <meta property="og:type" content="website" />
+    <meta
+      property="og:title"
+      content="Pangkas Byte | Local Disk Usage Analyzer and Safe Cleanup"
+    />
+    <meta
+      property="og:description"
+      content="Inspect disk usage locally, review every Safe to clean verdict with evidence, and move batches to Trash with one-click restore."
+    />
+    <meta property="og:url" content="https://pangkasbyte.expertition360.com/" />
+    <meta
+      property="og:image"
+      content="https://pangkasbyte.expertition360.com/assets/screenshots/explorer-rings-light.png"
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Bitter:wght@600;700&family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to main content</a>
+
+    <header class="site-header">
+      <div class="container header-inner">
+        <a class="brand-link" href="#top" aria-label="Pangkas Byte home">
+          <img
+            class="brand-logo"
+            src="/assets/brand/pangkas-byte-logo-on-light.webp"
+            alt="Pangkas Byte"
+            width="142"
+            height="30"
+          />
+        </a>
+        <nav class="site-nav" aria-label="Primary navigation">
+          <a href="#walkthrough">Demo</a>
+          <a href="#receipts">Receipts</a>
+          <a href="#compare">Compare</a>
+          <a href="#install">Install</a>
+          <a href="#architecture">How it works</a>
+        </nav>
+        <div class="header-actions">
+          <a
+            class="btn btn-outline btn-sm"
+            href="https://github.com/expertition360/pangkas-byte"
+            target="_blank"
+            rel="noopener noreferrer"
+            >GitHub</a
+          >
+          <a
+            class="btn btn-primary btn-sm"
+            href="https://github.com/expertition360/pangkas-byte/releases/latest"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Download</a
+          >
+        </div>
+      </div>
+    </header>
+
+    <main id="main">
+      <!-- First Viewport: Thesis + Interactive Workbench Preview -->
+      <section id="top" class="hero">
+        <div class="container hero-grid">
+          <div class="hero-copy">
+            <h1>Know what fills your disk before you delete a byte.</h1>
+            <p class="hero-lead">
+              Pangkas Byte is a local-only, open-source disk usage analyzer and
+              cleanup desktop utility for macOS, Linux, and Windows. It pairs a
+              parallel Rust scanner and disk-backed SQLite store with synced
+              Rings and Treemap charts, explainable verdicts, and Trash-first
+              restore.
+            </p>
+            <div class="hero-actions">
+              <a
+                class="btn btn-primary"
+                href="https://github.com/expertition360/pangkas-byte/releases/latest"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M12 3v12" />
+                  <path d="M7 10l5 5 5-5" />
+                  <path d="M4 20h16" />
+                </svg>
+                <span>Download beta</span>
+              </a>
+              <a class="btn btn-outline" href="#walkthrough">
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <polygon points="6 4 20 12 6 20 6 4" />
+                </svg>
+                <span>Watch 19s demo</span>
+              </a>
+            </div>
+            <div class="hero-facts">
+              <span>
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                </svg>
+                100% local, zero telemetry
+              </span>
+              <span>
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <rect x="3" y="4" width="18" height="12" rx="2" />
+                  <path d="M8 20h8" />
+                  <path d="M12 16v4" />
+                </svg>
+                macOS, Linux, Windows
+              </span>
+              <span>
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M4 7h16" />
+                  <path d="M10 11v6" />
+                  <path d="M14 11v6" />
+                  <path d="M5 7l1 12a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2l1-12" />
+                  <path d="M9 7V4h6v3" />
+                </svg>
+                Trash-first with undo manifest
+              </span>
+              <span>
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <polyline points="16 18 22 12 16 6" />
+                  <polyline points="8 6 2 12 8 18" />
+                </svg>
+                Open source (MIT / Apache-2.0)
+              </span>
+            </div>
+          </div>
+
+          <figure
+            class="showcase-frame"
+            aria-label="Pangkas Byte desktop interface preview"
+          >
+            <div class="showcase-bar">
+              <div
+                class="showcase-tabs"
+                role="tablist"
+                aria-label="Workbench views"
+              >
+                <button
+                  type="button"
+                  class="tab-btn"
+                  role="tab"
+                  aria-selected="true"
+                  data-view="rings"
+                >
+                  Explorer + Rings
+                </button>
+                <button
+                  type="button"
+                  class="tab-btn"
+                  role="tab"
+                  aria-selected="false"
+                  data-view="safe"
+                >
+                  Safe to clean
+                </button>
+                <button
+                  type="button"
+                  class="tab-btn"
+                  role="tab"
+                  aria-selected="false"
+                  data-view="treemap"
+                >
+                  Treemap
+                </button>
+                <button
+                  type="button"
+                  class="tab-btn"
+                  role="tab"
+                  aria-selected="false"
+                  data-view="review"
+                >
+                  Cleanup review
+                </button>
+              </div>
+              <button
+                type="button"
+                class="theme-toggle"
+                id="heroThemeBtn"
+                aria-pressed="false"
+              >
+                Dark mode
+              </button>
+            </div>
+            <div class="showcase-stage">
+              <img
+                id="heroPreviewImg"
+                src="/assets/screenshots/explorer-rings-light.png"
+                alt="Pangkas Byte Explorer treegrid paired with the concentric Rings Chart"
+                width="1920"
+                height="1200"
+              />
+            </div>
+            <figcaption class="showcase-caption" id="heroPreviewCaption">
+              Parent-first, largest-first Explorer paired with a synced
+              concentric Rings Chart across 36.6 GB in /Users/demo.
+            </figcaption>
+          </figure>
+        </div>
+      </section>
+
+      <!-- 19-Second Usage Walkthrough (Solid Dark Slate Band) -->
+      <section id="walkthrough" class="section section-dark on-dark">
+        <div class="container">
+          <div class="section-head">
+            <h2>From scan to Trash in 19 seconds</h2>
+            <p>
+              Every scan stays on disk, classifies caches with an embedded rule
+              pack, and waits for a category-grouped review before touching a
+              single file.
+            </p>
+          </div>
+
+          <div class="video-layout">
+            <div class="video-shell">
+              <video
+                controls
+                preload="metadata"
+                playsinline
+                poster="/assets/media/usage-poster.webp"
+              >
+                <source
+                  src="/assets/media/pangkas-byte-usage.mp4"
+                  type="video/mp4"
+                />
+                Your browser does not support embedded MP4 playback.
+              </video>
+            </div>
+
+            <div class="video-notes">
+              <ol class="video-steps">
+                <li>
+                  <span class="step-time num">0:00</span>
+                  <div>
+                    <strong>Pick a folder or volume.</strong> Scan your home
+                    folder, a single directory, or a mounted drive locally.
+                  </div>
+                </li>
+                <li>
+                  <span class="step-time num">0:02</span>
+                  <div>
+                    <strong>Explore in sync.</strong> Browse largest-first rows
+                    alongside the concentric Rings Chart.
+                  </div>
+                </li>
+                <li>
+                  <span class="step-time num">0:06</span>
+                  <div>
+                    <strong>Read the receipt.</strong> Check the category match,
+                    age signal, and veto checks on any item.
+                  </div>
+                </li>
+                <li>
+                  <span class="step-time num">0:09</span>
+                  <div>
+                    <strong>Select safe matches.</strong> Pick all Safe to clean
+                    items across every page and toggle to Treemap view.
+                  </div>
+                </li>
+                <li>
+                  <span class="step-time num">0:12</span>
+                  <div>
+                    <strong>Move to Trash with restore.</strong> Confirm the
+                    grouped batch; a local manifest keeps one-click undo ready
+                    until Trash is emptied.
+                  </div>
+                </li>
+              </ol>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Interactive Scoring Receipt Explorer -->
+      <section id="receipts" class="section">
+        <div class="container">
+          <div class="section-head">
+            <h2>Every recommendation shows its receipt</h2>
+            <p>
+              Verdicts follow a simple rule: additive signals propose a score,
+              and hard vetoes override it. Click an item from the sample
+              /Users/demo scan below to inspect how Pangkas Byte reaches Safe to
+              clean or Review first.
+            </p>
+          </div>
+
+          <div class="receipt-workbench">
+            <div
+              class="receipt-list"
+              role="group"
+              aria-label="Sample scanned items"
+            >
+              <div class="receipt-list-head">
+                <span>Sample item (/Users/demo)</span>
+                <span>Verdict and size</span>
+              </div>
+              <button
+                type="button"
+                class="receipt-item"
+                aria-pressed="true"
+                data-receipt="derived"
+              >
+                <span>
+                  <span class="receipt-item-name">DerivedData</span>
+                  <span class="receipt-item-path"
+                    >/Users/demo/Library/Developer/Xcode/DerivedData</span
+                  >
+                </span>
+                <span class="verdict-chip verdict-safe">Safe to clean</span>
+                <span class="receipt-item-size num">8.6 GB</span>
+              </button>
+              <button
+                type="button"
+                class="receipt-item"
+                aria-pressed="false"
+                data-receipt="npm"
+              >
+                <span>
+                  <span class="receipt-item-name">.npm</span>
+                  <span class="receipt-item-path">/Users/demo/.npm</span>
+                </span>
+                <span class="verdict-chip verdict-safe">Safe to clean</span>
+                <span class="receipt-item-size num">1.2 GB</span>
+              </button>
+              <button
+                type="button"
+                class="receipt-item"
+                aria-pressed="false"
+                data-receipt="movies"
+              >
+                <span>
+                  <span class="receipt-item-name">Movies</span>
+                  <span class="receipt-item-path">/Users/demo/Movies</span>
+                </span>
+                <span class="verdict-chip verdict-review">Review first</span>
+                <span class="receipt-item-size num">21.5 GB</span>
+              </button>
+              <button
+                type="button"
+                class="receipt-item"
+                aria-pressed="false"
+                data-receipt="docker"
+              >
+                <span>
+                  <span class="receipt-item-name">Docker cache (running)</span>
+                  <span class="receipt-item-path"
+                    >/Users/demo/Library/Containers/com.docker.docker</span
+                  >
+                </span>
+                <span class="verdict-chip verdict-review">Review first</span>
+                <span class="receipt-item-size num">6.4 GB</span>
+              </button>
+            </div>
+
+            <div class="receipt-panel" id="receiptPanel" aria-live="polite">
+              <div class="receipt-panel-top">
+                <div>
+                  <h3 id="rcTitle">DerivedData</h3>
+                  <div class="receipt-meta" id="rcBadges">
+                    <span class="verdict-chip verdict-safe">Safe to clean</span>
+                    <span class="flag-chip">Large</span>
+                    <span class="flag-chip">Stale</span>
+                  </div>
+                </div>
+                <div class="receipt-size-lg num" id="rcSize">8.6 GB</div>
+              </div>
+              <div class="receipt-path-box" id="rcPath">
+                /Users/demo/Library/Developer/Xcode/DerivedData
+              </div>
+              <p class="receipt-summary" id="rcSummary">
+                Xcode DerivedData rebuilds indexes, intermediates, and build
+                products automatically on the next build.
+              </p>
+              <table
+                class="signal-table"
+                aria-label="Scoring receipt breakdown"
+              >
+                <tbody id="rcSignals">
+                  <tr>
+                    <td>Category match: Xcode DerivedData (safe)</td>
+                    <td class="sig-pos">+45</td>
+                  </tr>
+                  <tr>
+                    <td>Modification age: untouched 48 days</td>
+                    <td class="sig-pos">+20</td>
+                  </tr>
+                  <tr>
+                    <td>
+                      Hard vetoes: running owner, protected zone, cloud sync
+                    </td>
+                    <td class="sig-neutral">0 vetoes</td>
+                  </tr>
+                </tbody>
+              </table>
+              <div class="receipt-rule-foot">
+                <span class="mono" id="rcRule"
+                  >rule-pack-v1 (read-only embedded bundle)</span
+                >
+                <span id="rcCleanupMode">Eligible for bulk Trash batch</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Honest Comparison -->
+      <section id="compare" class="section section-surface">
+        <div class="container">
+          <div class="section-head">
+            <h2>How Pangkas Byte compares</h2>
+            <p>
+              Pangkas Byte builds on workflows popularized by TreeSize and GNOME
+              Disk Usage Analyzer (Baobab). Each tool fits a different priority.
+            </p>
+          </div>
+
+          <div class="table-wrap">
+            <table class="compare-table">
+              <thead>
+                <tr>
+                  <th>Capability</th>
+                  <th class="col-pb">Pangkas Byte (Public Beta)</th>
+                  <th>TreeSize (Free / Pro)</th>
+                  <th>GNOME Baobab</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Platforms</td>
+                  <td>macOS, Linux, Windows</td>
+                  <td>Windows only</td>
+                  <td>Linux and Unix-like desktops</td>
+                </tr>
+                <tr>
+                  <td>License</td>
+                  <td>Open source (MIT OR Apache-2.0)</td>
+                  <td>Proprietary (Freeware / Paid Pro)</td>
+                  <td>Open source (GPL-2.0-or-later)</td>
+                </tr>
+                <tr>
+                  <td>Scan engine</td>
+                  <td>
+                    Parallel Rust walker with OS bulk APIs and disk-backed
+                    SQLite store
+                  </td>
+                  <td>Direct NTFS MFT parsing on local Windows drives</td>
+                  <td>Native GTK / GIO directory traversal</td>
+                </tr>
+                <tr>
+                  <td>Visualizations</td>
+                  <td>
+                    Explorer treegrid, inline bars, Rings Chart, Treemap Chart
+                  </td>
+                  <td>Explorer tree, inline bars, Treemap and charts (Pro)</td>
+                  <td>Folder list, Rings Chart, Treemap Chart</td>
+                </tr>
+                <tr>
+                  <td>Cleanup verdicts</td>
+                  <td>
+                    21-category embedded rule pack, additive score, hard vetoes,
+                    receipts
+                  </td>
+                  <td>
+                    Manual review; custom filters and duplicate finder (Pro)
+                  </td>
+                  <td>Analysis only (manual delete or Trash per folder)</td>
+                </tr>
+                <tr>
+                  <td>Batch cleanup</td>
+                  <td>
+                    Category-grouped review, Trash-first, owner-process skips,
+                    restore log
+                  </td>
+                  <td>Explorer delete, bulk move and archive actions (Pro)</td>
+                  <td>Single-item move to Trash</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="compare-notes">
+            <div class="compare-note">
+              <h3>Choose TreeSize</h3>
+              <p>
+                Best when you work on Windows and want raw NTFS MFT scan speed,
+                code-signed installers, duplicate search, or cloud-bucket
+                analysis in Pro.
+              </p>
+            </div>
+            <div class="compare-note">
+              <h3>Choose GNOME Baobab</h3>
+              <p>
+                Best when you run Linux/GNOME and want a distro-native GTK tool
+                with zero webview overhead and built-in GVfs remote-mount
+                scanning.
+              </p>
+            </div>
+            <div class="compare-note">
+              <h3>Choose Pangkas Byte</h3>
+              <p>
+                Best when you want one MIT/Apache-2.0 utility across macOS,
+                Linux, and Windows pairing Explorer, Rings, and Treemap with
+                explainable cleanup receipts and Trash-first undo.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Install & Verification -->
+      <section id="install" class="section">
+        <div class="container">
+          <div class="section-head">
+            <h2>Install and verify checksums</h2>
+            <p>
+              Prebuilt release packages and
+              <span class="mono">SHA256SUMS.txt</span> checksums are published
+              on GitHub Releases. Beta builds are currently unsigned.
+            </p>
+          </div>
+
+          <div class="install-layout">
+            <div>
+              <div
+                class="os-tabs"
+                role="tablist"
+                aria-label="Operating system install instructions"
+              >
+                <button
+                  type="button"
+                  class="os-tab"
+                  role="tab"
+                  aria-selected="true"
+                  data-os="macos"
+                >
+                  macOS
+                </button>
+                <button
+                  type="button"
+                  class="os-tab"
+                  role="tab"
+                  aria-selected="false"
+                  data-os="linux"
+                >
+                  Linux
+                </button>
+                <button
+                  type="button"
+                  class="os-tab"
+                  role="tab"
+                  aria-selected="false"
+                  data-os="windows"
+                >
+                  Windows
+                </button>
+              </div>
+
+              <div class="install-panel" id="panel-macos" role="tabpanel">
+                <ol>
+                  <li>
+                    Download the universal disk image (<span class="mono"
+                      >Pangkas-Byte_*_universal.dmg</span
+                    >) from
+                    <a
+                      href="https://github.com/expertition360/pangkas-byte/releases/latest"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      >GitHub Releases</a
+                    >
+                    and drag <strong>Pangkas Byte.app</strong> into
+                    <span class="mono">/Applications</span>.
+                  </li>
+                  <li>
+                    Verify the SHA-256 checksum against
+                    <span class="mono">SHA256SUMS.txt</span>. Because beta
+                    builds are unsigned, remove the browser quarantine attribute
+                    if macOS blocks first launch:
+                    <div class="code-block">
+                      <code
+                        >xattr -dr com.apple.quarantine "/Applications/Pangkas
+                        Byte.app"</code
+                      >
+                      <button
+                        type="button"
+                        class="copy-btn"
+                        data-copy='xattr -dr com.apple.quarantine "/Applications/Pangkas Byte.app"'
+                      >
+                        Copy
+                      </button>
+                    </div>
+                  </li>
+                  <li>
+                    For protected directories like
+                    <span class="mono">~/Library</span> or whole volumes, open
+                    <strong
+                      >System Settings &gt; Privacy &amp; Security &gt; Full
+                      Disk Access</strong
+                    >, add Pangkas Byte, and reopen the app.
+                  </li>
+                </ol>
+              </div>
+
+              <div
+                class="install-panel"
+                id="panel-linux"
+                role="tabpanel"
+                hidden
+              >
+                <ol>
+                  <li>
+                    Download the <span class="mono">.AppImage</span> or
+                    <span class="mono">.deb</span> package from
+                    <a
+                      href="https://github.com/expertition360/pangkas-byte/releases/latest"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      >GitHub Releases</a
+                    >
+                    and check its hash against
+                    <span class="mono">SHA256SUMS.txt</span>.
+                  </li>
+                  <li>
+                    Run the AppImage directly or install the Debian/Ubuntu
+                    package:
+                    <div class="code-block">
+                      <code
+                        >chmod +x Pangkas-Byte_*.AppImage &amp;&amp;
+                        ./Pangkas-Byte_*.AppImage</code
+                      >
+                      <button
+                        type="button"
+                        class="copy-btn"
+                        data-copy="chmod +x Pangkas-Byte_*.AppImage && ./Pangkas-Byte_*.AppImage"
+                      >
+                        Copy
+                      </button>
+                    </div>
+                    <div class="code-block">
+                      <code>sudo apt install ./Pangkas-Byte_*.deb</code>
+                      <button
+                        type="button"
+                        class="copy-btn"
+                        data-copy="sudo apt install ./Pangkas-Byte_*.deb"
+                      >
+                        Copy
+                      </button>
+                    </div>
+                  </li>
+                </ol>
+              </div>
+
+              <div
+                class="install-panel"
+                id="panel-windows"
+                role="tabpanel"
+                hidden
+              >
+                <ol>
+                  <li>
+                    Download the NSIS installer (<span class="mono"
+                      >Pangkas-Byte_*_x64-setup.exe</span
+                    >) from
+                    <a
+                      href="https://github.com/expertition360/pangkas-byte/releases/latest"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      >GitHub Releases</a
+                    >.
+                  </li>
+                  <li>
+                    Verify the installer checksum against
+                    <span class="mono">SHA256SUMS.txt</span> before running it.
+                  </li>
+                  <li>
+                    Because beta builds do not yet carry a Windows code-signing
+                    certificate, SmartScreen may warn on launch. Choose
+                    <strong>More info &gt; Run anyway</strong> after confirming
+                    the hash.
+                  </li>
+                </ol>
+              </div>
+            </div>
+
+            <aside class="beta-notice">
+              <h3>Public beta safeguards</h3>
+              <ul>
+                <li>
+                  <strong>Trash first by default:</strong> Deletions move to
+                  your OS Trash and write a local manifest so you can restore
+                  the last batch in one click until Trash is emptied.
+                </li>
+                <li>
+                  <strong>Review-first boundary:</strong> Items marked Review
+                  first can only move to Trash. Permanent deletion is available
+                  only as an explicit opt-in on all-safe batches.
+                </li>
+                <li>
+                  <strong>Heuristics, not guarantees:</strong> Safe to clean
+                  verdicts come from path, age, size, and extension rules.
+                  Always verify listed paths in the review screen before
+                  confirming.
+                </li>
+                <li>
+                  <strong>Nothing leaves your machine:</strong> Scans, SQLite
+                  result stores, settings, and deletion manifests stay local.
+                </li>
+              </ul>
+            </aside>
+          </div>
+        </div>
+      </section>
+
+      <!-- Architecture & Local Guarantees -->
+      <section id="architecture" class="section section-surface">
+        <div class="container">
+          <div class="section-head">
+            <h2>Built for large volumes without eating RAM</h2>
+            <p>
+              The Rust engine owns traversal, SQLite storage, and deletion
+              verification. The UI reads bounded pages from disk so memory stays
+              flat across millions of files.
+            </p>
+          </div>
+
+          <div class="arch-grid">
+            <div class="arch-col">
+              <div class="arch-item">
+                <h3>OS-native bulk directory reading</h3>
+                <p>
+                  On macOS, the walker calls
+                  <span class="mono">getattrlistbulk</span> with a reusable 64
+                  KiB scratch buffer to fetch entry metadata in one kernel round
+                  trip per batch. On Windows, it uses extended-length
+                  <span class="mono">\\?\</span> paths and
+                  <span class="mono">GetFileInformationByHandleEx</span>. Cloud
+                  placeholders never hydrate because file contents are never
+                  opened.
+                </p>
+              </div>
+              <div class="arch-item">
+                <h3>Rotational disk and quota protection</h3>
+                <p>
+                  Spinning HDDs and remote mounts clamp concurrency to 2 walker
+                  threads and 1 SQLite reader to avoid seek storms. Each scan
+                  store enforces a free-space reserve (the larger of 5 GiB or 2%
+                  of volume space) and enables deletion authorization only after
+                  final metadata publication completes cleanly.
+                </p>
+              </div>
+            </div>
+
+            <div class="arch-col">
+              <div class="arch-item">
+                <h3>Hardware-adaptive worker budgets</h3>
+                <p>
+                  Concurrency and SQLite cache sizes scale automatically to host
+                  memory and storage type.
+                </p>
+                <table
+                  class="tier-table num"
+                  aria-label="Hardware scaling tiers"
+                >
+                  <thead>
+                    <tr>
+                      <th>Host tier</th>
+                      <th>Walkers (SSD / HDD)</th>
+                      <th>Ingest cache</th>
+                      <th>Read pool</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td>Low RAM (&lt;= 4 GiB)</td>
+                      <td>4 / 2</td>
+                      <td>16 MiB</td>
+                      <td>1 conn</td>
+                    </tr>
+                    <tr>
+                      <td>Standard (4 to 16 GiB)</td>
+                      <td>8 / 2</td>
+                      <td>32 MiB</td>
+                      <td>2 conns</td>
+                    </tr>
+                    <tr>
+                      <td>High RAM (&gt;= 16 GiB)</td>
+                      <td>16 / 2</td>
+                      <td>128 MiB</td>
+                      <td>4 conns</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="arch-item">
+                <h3>Incremental WAL refresh after cleanup</h3>
+                <p>
+                  After you clean 256 or fewer unambiguous paths, Pangkas Byte
+                  refreshes only the affected subtrees inside an atomic SQLite
+                  WAL update instead of rescanning the whole drive.
+                </p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer on-dark">
+      <div class="container footer-inner">
+        <div class="footer-brand">
+          <img
+            src="/assets/brand/pangkas-byte-logo-on-dark.webp"
+            alt="Pangkas Byte"
+            width="132"
+            height="28"
+          />
+          <p>
+            Open-source (MIT / Apache-2.0) desktop utility built by
+            <a
+              href="https://expertition360.com/"
+              target="_blank"
+              rel="noopener noreferrer"
+              style="color: #f2f5f7"
+              >Expertition360</a
+            >.
+          </p>
+        </div>
+        <div class="footer-links">
+          <a
+            href="https://github.com/expertition360/pangkas-byte"
+            target="_blank"
+            rel="noopener noreferrer"
+            >GitHub</a
+          >
+          <a
+            href="https://github.com/expertition360/pangkas-byte/releases/latest"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Releases</a
+          >
+          <a
+            href="https://github.com/expertition360/pangkas-byte/blob/main/SECURITY.md"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Security</a
+          >
+          <a
+            href="https://expertition360.com/"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Expertition360</a
+          >
+        </div>
+      </div>
+    </footer>
+
+    <script src="/app.js" defer></script>
+  </body>
+</html>
