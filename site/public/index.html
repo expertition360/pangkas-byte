@@ -822,39 +822,41 @@
                   Concurrency and SQLite cache sizes scale automatically to host
                   memory and storage type.
                 </p>
-                <table
-                  class="tier-table num"
-                  aria-label="Hardware scaling tiers"
-                >
-                  <thead>
-                    <tr>
-                      <th>Host tier</th>
-                      <th>Walkers (SSD / HDD)</th>
-                      <th>Ingest cache</th>
-                      <th>Read pool</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr>
-                      <td>Low RAM (&lt;= 4 GiB)</td>
-                      <td>4 / 2</td>
-                      <td>16 MiB</td>
-                      <td>1 conn</td>
-                    </tr>
-                    <tr>
-                      <td>Standard (4 to 16 GiB)</td>
-                      <td>8 / 2</td>
-                      <td>32 MiB</td>
-                      <td>2 conns</td>
-                    </tr>
-                    <tr>
-                      <td>High RAM (&gt;= 16 GiB)</td>
-                      <td>16 / 2</td>
-                      <td>128 MiB</td>
-                      <td>4 conns</td>
-                    </tr>
-                  </tbody>
-                </table>
+                <div class="tier-table-wrap">
+                  <table
+                    class="tier-table num"
+                    aria-label="Hardware scaling tiers"
+                  >
+                    <thead>
+                      <tr>
+                        <th>Host tier</th>
+                        <th>Walkers (SSD / HDD)</th>
+                        <th>Ingest cache</th>
+                        <th>Read pool</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr>
+                        <td>Low RAM (&lt;= 4 GiB)</td>
+                        <td>4 / 2</td>
+                        <td>16 MiB</td>
+                        <td>1 conn</td>
+                      </tr>
+                      <tr>
+                        <td>Standard (4 to 16 GiB)</td>
+                        <td>8 / 2</td>
+                        <td>32 MiB</td>
+                        <td>2 conns</td>
+                      </tr>
+                      <tr>
+                        <td>High RAM (&gt;= 16 GiB)</td>
+                        <td>16 / 2</td>
+                        <td>128 MiB</td>
+                        <td>4 conns</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
               </div>
               <div class="arch-item">
                 <h3>Incremental WAL refresh after cleanup</h3>
