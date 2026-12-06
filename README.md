@@ -3,6 +3,14 @@
 A local-only, open-source disk usage analyzer and safe cleanup desktop utility
 for macOS, Linux, and Windows.
 
+<a href="https://www.producthunt.com/posts/pangkas-byte?embed=true&utm_source=badge-featured&utm_medium=badge&utm_campaign=badge-pangkas-byte" target="_blank" rel="noopener noreferrer">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.producthunt.com/widgets/embed-image/v1/featured.svg?post_id=1341122&theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.producthunt.com/widgets/embed-image/v1/featured.svg?post_id=1341122&theme=light" />
+    <img alt="Pangkas Byte - Open-source disk analyzer with safe cleanup receipts | Product Hunt" src="https://api.producthunt.com/widgets/embed-image/v1/featured.svg?post_id=1341122&theme=light" width="250" height="54" />
+  </picture>
+</a>
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/explorer-rings-dark.png" />
   <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/explorer-rings-light.png" />
