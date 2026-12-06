@@ -359,7 +359,31 @@ p {
   display: flex;
   flex-wrap: wrap;
   gap: 0.75rem;
-  margin-bottom: 1.5rem;
+  margin-bottom: 1.15rem;
+}
+
+.hero-launch-badge {
+  margin-bottom: 1.35rem;
+}
+
+.ph-badge-link {
+  display: inline-flex;
+  border-radius: 10px;
+  transition:
+    transform 160ms var(--ease-out),
+    opacity 160ms var(--ease-out);
+}
+
+.ph-badge-link:hover {
+  transform: translateY(-1px);
+  opacity: 0.94;
+}
+
+.ph-badge-link img {
+  display: block;
+  width: 222px;
+  height: auto;
+  max-width: 100%;
 }
 
 .hero-facts {
