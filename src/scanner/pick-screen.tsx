@@ -22,6 +22,8 @@ function parseBoundedInteger(
 
 export function PickScreen(props: {
   isDesktop: boolean
+  sandboxed?: boolean
+  homeNeedsGrant?: boolean
   selected: 'home' | 'volume' | 'folder'
   onSelect: (value: 'home' | 'volume' | 'folder') => void
   target: string
@@ -131,7 +133,11 @@ export function PickScreen(props: {
                   <House className="pb-target-icon" aria-hidden="true" />
                   <span className="pb-target-name">Home folder</span>
                 </span>
-                <span className="pb-target-meta">{props.homePath}</span>
+                <span className="pb-target-meta">
+                  {props.sandboxed && props.homeNeedsGrant
+                    ? `${props.homePath} · grant folder access on scan`
+                    : props.homePath}
+                </span>
               </button>
               {props.isDesktop && (
                 <>
@@ -177,7 +183,9 @@ export function PickScreen(props: {
                     <span className="pb-target-meta">
                       {props.selected === 'volume'
                         ? `${props.target} · full disk scans take longer`
-                        : 'Pick a mounted disk. Full Disk Access may be required.'}
+                        : props.sandboxed
+                          ? 'Pick a mounted disk or folder to grant read/write access.'
+                          : 'Pick a mounted disk. Full Disk Access may be required.'}
                     </span>
                   </button>
                 </>

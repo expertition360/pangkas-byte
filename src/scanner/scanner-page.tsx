@@ -5,7 +5,11 @@ import {
   isFocusableRestoreTarget,
   useAppBlockingActivity,
 } from '../app-blocking-loader'
-import { pickFolder } from '../domain/dialog-adapter'
+import {
+  hasSandboxGrant,
+  pickFolder,
+  registerSandboxGrant,
+} from '../domain/dialog-adapter'
 import {
   DEFAULT_SETTINGS,
   isPermanentDeleteCancelledMessage,
@@ -526,188 +530,275 @@ export function ScannerPage() {
     [persistSettings, settings],
   )
 
+  const persistSandboxGrant = useCallback(
+    async (chosenPath: string) => {
+      if (gateway?.kind !== 'desktop' || info?.sandboxed !== true) return
+      const updatedRoots = await Effect.runPromise(
+        registerSandboxGrant(chosenPath).pipe(
+          Effect.tapCause((cause) =>
+            Effect.logError(cause).pipe(
+              Effect.annotateLogs({
+                component: 'scanner-sandbox-grant',
+                boundary: 'tauri-register-sandbox-grant',
+              }),
+            ),
+          ),
+        ),
+      ).catch(() => null)
+      if (updatedRoots !== null) {
+        setInfo((current) =>
+          current === null
+            ? current
+            : { ...current, grantedRoots: updatedRoots },
+        )
+      }
+    },
+    [gateway?.kind, info?.sandboxed],
+  )
+
+  const runScanForTarget = useCallback(
+    (targetPath: string, retainAllFiles: boolean) => {
+      if (gateway === null || scanStartedRef.current) return
+      reviewRequestRef.current += 1
+      receiptRequestRef.current += 1
+      refreshRequestRef.current += 1
+      treeRequestRef.current += 1
+      resetTreeRequestState()
+      treemapRequestRef.current += 1
+      selectionRequestRef.current += 1
+      if (cachedSession !== null) clearSession()
+      else resultSession?.dispose()
+      resultSessionRef.current = null
+      setResultSession(null)
+      setTreeCache(null)
+      setResultSummary(null)
+      setTreeWindow(null)
+      setTreeExpandedPaths([])
+      setTreePageIndex(0)
+      setTreePending(false)
+      setTreeError(null)
+      setTreeRevealPath(null)
+      setTreeRevealFocus(false)
+      setResultMetadata(null)
+      setTreemap(null)
+      setReviewItems([])
+      setReviewSummary(null)
+      setReviewSelection(null)
+      setReviewOffset(0)
+      setReviewPending(false)
+      reviewPendingRef.current = false
+      setReviewLoadError(null)
+      setReviewLoadErrorOffset(null)
+      setBatchOperation(null)
+      setBatchPending(false)
+      batchPendingRef.current = false
+      setBatchError(null)
+      treeWindowCacheRef.current.clear()
+      listRequestRef.current += 1
+      resetListRequestState()
+      listPageCacheRef.current.clear()
+      setListPage(null)
+      setListPageIndex(0)
+      setListError(null)
+      setExplorerView('tree')
+      bumpListCacheVersion((version) => version + 1)
+      reviewChunkCacheRef.current.clear()
+      reviewTokenRef.current = null
+      bumpTreeCacheVersion((version) => version + 1)
+      setReceipt(null)
+      setReceiptPending(false)
+      setReport(null)
+      setSelection(emptyResultSelection())
+      setSelectionVersion(0)
+      setSelectionView(emptySelectionView())
+      setTreeSelectionStatuses([])
+      setSelectionPending(false)
+      selectionPendingRef.current = false
+      setSelectionNotice(null)
+      setRefreshState('idle')
+      setRefreshMode('full')
+      setRefreshError(null)
+      scanStartedRef.current = true
+      scanAbortRef.current?.abort()
+      const scanController = new AbortController()
+      scanAbortRef.current = scanController
+      setScanError(null)
+      setCancelRequested(false)
+
+      setProgress({
+        entriesSeen: 0,
+        bytesSeen: 0,
+        currentDir: targetPath,
+        phase: 'walking',
+      })
+      setPhase('scanning')
+
+      gateway
+        .scan(
+          {
+            target: targetPath,
+            staleDays: settings.staleDays,
+            largeMb: settings.largeMb,
+            retainAllFiles,
+          },
+          (snapshot) => {
+            if (
+              !scanController.signal.aborted &&
+              !componentDisposedRef.current
+            ) {
+              setProgress(snapshot)
+            }
+          },
+        )
+        .then((source) =>
+          createResultSession(
+            source,
+            settings,
+            (activity) => {
+              if (
+                scanController.signal.aborted ||
+                componentDisposedRef.current
+              ) {
+                return
+              }
+              setProgress((current) => ({
+                ...current,
+                phase: activity.phase,
+                processedItems: activity.processed,
+                totalItems: activity.total,
+              }))
+            },
+            scanController.signal,
+          ),
+        )
+        .then((created) => {
+          if (scanController.signal.aborted || componentDisposedRef.current) {
+            created.session.dispose()
+            return
+          }
+          setResultSession(created.session)
+          setTreeCache(created.treeCache)
+          setResultSummary(created.initial.summary)
+          setTreemap(created.initial.treemap)
+          setTreemapDetail(created.initial.treemap.detail)
+          setGaps(
+            created.initial.gaps.map((gap) => ({
+              path: gap.path,
+              status: gap.status,
+            })),
+          )
+          setGapTotal(created.initial.gapTotal)
+          setResultMetadata({
+            scanId: created.initial.scanId,
+            unknownGapTotal: created.initial.unknownGapTotal,
+            policySkips: created.initial.policySkips,
+            cancelled: created.initial.cancelled,
+            incomplete: created.initial.incomplete,
+          })
+          setFilter('all')
+          setExplorerView('tree')
+          setListPage(created.initial.page)
+          setListPageIndex(0)
+          setListError(null)
+          listPageCacheRef.current = setBoundedWindowValue(
+            new Map(),
+            explorerListPageCacheKey(
+              explorerListCacheIdentity(
+                created.initial.scanId ?? 'session',
+                'all',
+              ),
+              0,
+            ),
+            created.initial.page,
+            RESULT_PAGE_CACHE_LIMIT,
+          )
+          bumpListCacheVersion((version) => version + 1)
+          setSelection(emptyResultSelection())
+          setSelectionView(emptySelectionView())
+          setTreeSelectionStatuses([])
+          setSelectionPending(false)
+          selectionPendingRef.current = false
+          scanStartedRef.current = false
+          if (scanAbortRef.current === scanController)
+            scanAbortRef.current = null
+          setCancelRequested(false)
+          setPhase('results')
+        })
+        .catch((error: Error) => {
+          if (scanController.signal.aborted || componentDisposedRef.current)
+            return
+          scanStartedRef.current = false
+          if (scanAbortRef.current === scanController)
+            scanAbortRef.current = null
+          setCancelRequested(false)
+          setScanError(
+            `The scan failed. Your files were not changed. ${error.message}`,
+          )
+          setPhase('error')
+        })
+    },
+    [
+      gateway,
+      resetListRequestState,
+      resetTreeRequestState,
+      resultSession,
+      settings,
+    ],
+  )
+
   const startScan = useCallback(() => {
     if (gateway === null || scanStartedRef.current) return
-    reviewRequestRef.current += 1
-    receiptRequestRef.current += 1
-    refreshRequestRef.current += 1
-    treeRequestRef.current += 1
-    resetTreeRequestState()
-    treemapRequestRef.current += 1
-    selectionRequestRef.current += 1
-    if (cachedSession !== null) clearSession()
-    else resultSession?.dispose()
-    resultSessionRef.current = null
-    setResultSession(null)
-    setTreeCache(null)
-    setResultSummary(null)
-    setTreeWindow(null)
-    setTreeExpandedPaths([])
-    setTreePageIndex(0)
-    setTreePending(false)
-    setTreeError(null)
-    setTreeRevealPath(null)
-    setTreeRevealFocus(false)
-    setResultMetadata(null)
-    setTreemap(null)
-    setReviewItems([])
-    setReviewSummary(null)
-    setReviewSelection(null)
-    setReviewOffset(0)
-    setReviewPending(false)
-    reviewPendingRef.current = false
-    setReviewLoadError(null)
-    setReviewLoadErrorOffset(null)
-    setBatchOperation(null)
-    setBatchPending(false)
-    batchPendingRef.current = false
-    setBatchError(null)
-    treeWindowCacheRef.current.clear()
-    listRequestRef.current += 1
-    resetListRequestState()
-    listPageCacheRef.current.clear()
-    setListPage(null)
-    setListPageIndex(0)
-    setListError(null)
-    setExplorerView('tree')
-    bumpListCacheVersion((version) => version + 1)
-    reviewChunkCacheRef.current.clear()
-    reviewTokenRef.current = null
-    bumpTreeCacheVersion((version) => version + 1)
-    setReceipt(null)
-    setReceiptPending(false)
-    setReport(null)
-    setSelection(emptyResultSelection())
-    setSelectionVersion(0)
-    setSelectionView(emptySelectionView())
-    setTreeSelectionStatuses([])
-    setSelectionPending(false)
-    selectionPendingRef.current = false
-    setSelectionNotice(null)
-    setRefreshState('idle')
-    setRefreshMode('full')
-    setRefreshError(null)
-    scanStartedRef.current = true
-    scanAbortRef.current?.abort()
-    const scanController = new AbortController()
-    scanAbortRef.current = scanController
-    setScanError(null)
-    setCancelRequested(false)
-
     const targetPath = activeTargetPath(selectedTarget, target, info)
-
-    setProgress({
-      entriesSeen: 0,
-      bytesSeen: 0,
-      currentDir: targetPath,
-      phase: 'walking',
-    })
-    setPhase('scanning')
-
-    gateway
-      .scan(
-        {
-          target: targetPath,
-          staleDays: settings.staleDays,
-          largeMb: settings.largeMb,
-          retainAllFiles: selectedTarget === 'folder',
-        },
-        (snapshot) => {
-          if (!scanController.signal.aborted && !componentDisposedRef.current) {
-            setProgress(snapshot)
-          }
-        },
-      )
-      .then((source) =>
-        createResultSession(
-          source,
-          settings,
-          (activity) => {
-            if (scanController.signal.aborted || componentDisposedRef.current) {
-              return
-            }
-            setProgress((current) => ({
-              ...current,
-              phase: activity.phase,
-              processedItems: activity.processed,
-              totalItems: activity.total,
-            }))
-          },
-          scanController.signal,
-        ),
-      )
-      .then((created) => {
-        if (scanController.signal.aborted || componentDisposedRef.current) {
-          created.session.dispose()
-          return
-        }
-        setResultSession(created.session)
-        setTreeCache(created.treeCache)
-        setResultSummary(created.initial.summary)
-        setTreemap(created.initial.treemap)
-        setTreemapDetail(created.initial.treemap.detail)
-        setGaps(
-          created.initial.gaps.map((gap) => ({
-            path: gap.path,
-            status: gap.status,
-          })),
-        )
-        setGapTotal(created.initial.gapTotal)
-        setResultMetadata({
-          scanId: created.initial.scanId,
-          unknownGapTotal: created.initial.unknownGapTotal,
-          policySkips: created.initial.policySkips,
-          cancelled: created.initial.cancelled,
-          incomplete: created.initial.incomplete,
-        })
-        setFilter('all')
-        setExplorerView('tree')
-        setListPage(created.initial.page)
-        setListPageIndex(0)
-        setListError(null)
-        listPageCacheRef.current = setBoundedWindowValue(
-          new Map(),
-          explorerListPageCacheKey(
-            explorerListCacheIdentity(
-              created.initial.scanId ?? 'session',
-              'all',
+    if (
+      gateway.kind === 'desktop' &&
+      info?.sandboxed === true &&
+      !hasSandboxGrant(targetPath, info.grantedRoots ?? [])
+    ) {
+      if (targetPickerPending !== null) return
+      setTargetPickerPending(selectedTarget === 'volume' ? 'volume' : 'folder')
+      void (async () => {
+        try {
+          const chosen = await Effect.runPromise(
+            pickFolder(targetPath).pipe(
+              Effect.tapCause((cause) =>
+                Effect.logError(cause).pipe(
+                  Effect.annotateLogs({
+                    component: 'scanner-sandbox-grant',
+                    boundary: 'tauri-directory-dialog',
+                  }),
+                ),
+              ),
             ),
-            0,
-          ),
-          created.initial.page,
-          RESULT_PAGE_CACHE_LIMIT,
-        )
-        bumpListCacheVersion((version) => version + 1)
-        setSelection(emptyResultSelection())
-        setSelectionView(emptySelectionView())
-        setTreeSelectionStatuses([])
-        setSelectionPending(false)
-        selectionPendingRef.current = false
-        scanStartedRef.current = false
-        if (scanAbortRef.current === scanController) scanAbortRef.current = null
-        setCancelRequested(false)
-        setPhase('results')
-      })
-      .catch((error: Error) => {
-        if (scanController.signal.aborted || componentDisposedRef.current)
-          return
-        scanStartedRef.current = false
-        if (scanAbortRef.current === scanController) scanAbortRef.current = null
-        setCancelRequested(false)
-        setScanError(
-          `The scan failed. Your files were not changed. ${error.message}`,
-        )
-        setPhase('error')
-      })
+          ).catch(() => null)
+          if (chosen === null || componentDisposedRef.current) return
+          await persistSandboxGrant(chosen)
+          if (componentDisposedRef.current) return
+          setTarget(chosen)
+          const sameAsHome =
+            selectedTarget === 'home' &&
+            chosen.replace(/\/+$/, '').toLowerCase() ===
+              info.homePath.replace(/\/+$/, '').toLowerCase()
+          const nextSelected =
+            selectedTarget === 'home' && !sameAsHome ? 'folder' : selectedTarget
+          if (nextSelected !== selectedTarget) {
+            setSelectedTarget(nextSelected)
+          }
+          runScanForTarget(chosen, nextSelected === 'folder')
+        } finally {
+          if (!componentDisposedRef.current) setTargetPickerPending(null)
+        }
+      })()
+      return
+    }
+    runScanForTarget(targetPath, selectedTarget === 'folder')
   }, [
     gateway,
     info,
-    resetListRequestState,
-    resetTreeRequestState,
-    resultSession,
+    persistSandboxGrant,
+    runScanForTarget,
     selectedTarget,
     target,
-    settings,
+    targetPickerPending,
   ])
 
   const returnToStart = useCallback(() => {
@@ -2343,6 +2434,7 @@ export function ScannerPage() {
           ),
         ).catch(() => null)
         if (chosen !== null) {
+          await persistSandboxGrant(chosen)
           setTarget(chosen)
           setSelectedTarget(kind)
         }
@@ -2350,7 +2442,7 @@ export function ScannerPage() {
         setTargetPickerPending(null)
       }
     },
-    [gateway, info, target, targetPickerPending],
+    [gateway, info, persistSandboxGrant, target, targetPickerPending],
   )
 
   const restoreLast = useCallback(async () => {
@@ -2570,6 +2662,11 @@ export function ScannerPage() {
       {phase === 'pick' && gateway !== null && (
         <PickScreen
           isDesktop={gateway.kind === 'desktop'}
+          sandboxed={info?.sandboxed === true}
+          homeNeedsGrant={
+            info?.sandboxed === true &&
+            !hasSandboxGrant(info.homePath, info.grantedRoots ?? [])
+          }
           selected={selectedTarget}
           onSelect={setSelectedTarget}
           target={target}
@@ -2609,6 +2706,7 @@ export function ScannerPage() {
         treemap !== null && (
           <ResultsScreen
             summary={resultSummary}
+            sandboxed={info?.sandboxed === true}
             filter={filter}
             onFilter={changeFilter}
             explorerView={explorerView}

@@ -543,7 +543,10 @@ pub struct OsOwnerProbe;
 
 impl OwnerProbe for OsOwnerProbe {
     fn running(&self, process_names: &[String]) -> Result<HashSet<String>, String> {
-        if process_names.is_empty() {
+        if process_names.is_empty()
+            || cfg!(feature = "app-store")
+            || crate::app_identity::is_macos_sandboxed()
+        {
             return Ok(HashSet::new());
         }
         let mut system = System::new()
@@ -1314,7 +1317,16 @@ fn restore_native(receipt: &TrashReceipt, original_path: &Path) -> Result<(), St
     }
     manager
         .moveItemAtURL_toURL_error(&item_url, &destination)
-        .map_err(|error| macos::ns_error(&error))
+        .map_err(|error| {
+            let description = macos::ns_error(&error);
+            if crate::app_identity::is_macos_sandboxed() {
+                format!(
+                    "{description} (macOS App Sandbox blocked moving this item out of Trash; open Trash in Finder and choose Put Back.)"
+                )
+            } else {
+                description
+            }
+        })
 }
 
 #[cfg(target_os = "macos")]
@@ -1387,15 +1399,55 @@ mod macos {
             .ok_or_else(|| "native URL is not a filesystem path".to_owned())
     }
 
+    pub(super) struct ScopedUrl {
+        url: objc2::rc::Retained<NSURL>,
+        accessed: bool,
+    }
+
+    impl std::ops::Deref for ScopedUrl {
+        type Target = NSURL;
+
+        fn deref(&self) -> &Self::Target {
+            &self.url
+        }
+    }
+
+    impl Drop for ScopedUrl {
+        #[allow(unsafe_code)]
+        fn drop(&mut self) {
+            if self.accessed {
+                // SAFETY: `self.accessed` is true only when `startAccessingSecurityScopedResource`
+                // previously succeeded on `self.url`.
+                unsafe {
+                    self.url.stopAccessingSecurityScopedResource();
+                }
+            }
+        }
+    }
+
     #[allow(unsafe_code)]
     pub(super) fn create_bookmark(url: &NSURL) -> Result<String, String> {
-        let data = url
-            .bookmarkDataWithOptions_includingResourceValuesForKeys_relativeToURL_error(
+        let data = if crate::app_identity::is_macos_sandboxed() {
+            url.bookmarkDataWithOptions_includingResourceValuesForKeys_relativeToURL_error(
+                NSURLBookmarkCreationOptions::WithSecurityScope,
+                None,
+                None,
+            )
+            .or_else(|_| {
+                url.bookmarkDataWithOptions_includingResourceValuesForKeys_relativeToURL_error(
+                    NSURLBookmarkCreationOptions::WithoutImplicitSecurityScope,
+                    None,
+                    None,
+                )
+            })
+        } else {
+            url.bookmarkDataWithOptions_includingResourceValuesForKeys_relativeToURL_error(
                 NSURLBookmarkCreationOptions::WithoutImplicitSecurityScope,
                 None,
                 None,
             )
-            .map_err(|error| ns_error(&error))?;
+        }
+        .map_err(|error| ns_error(&error))?;
         let mut bytes = vec![0_u8; data.length()];
         if !bytes.is_empty() {
             unsafe {
@@ -1409,11 +1461,27 @@ mod macos {
     }
 
     #[allow(unsafe_code)]
-    pub(super) fn resolve_bookmark(value: &str) -> Result<objc2::rc::Retained<NSURL>, String> {
+    pub(super) fn resolve_bookmark(value: &str) -> Result<ScopedUrl, String> {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(value)
             .map_err(|error| error.to_string())?;
         let data = unsafe { NSData::dataWithBytes_length(bytes.as_ptr().cast(), bytes.len()) };
+        if crate::app_identity::is_macos_sandboxed() {
+            let mut stale = Bool::NO;
+            if let Ok(url) = unsafe {
+                NSURL::URLByResolvingBookmarkData_options_relativeToURL_bookmarkDataIsStale_error(
+                    &data,
+                    NSURLBookmarkResolutionOptions::WithSecurityScope
+                        | NSURLBookmarkResolutionOptions::WithoutUI
+                        | NSURLBookmarkResolutionOptions::WithoutMounting,
+                    None,
+                    &mut stale,
+                )
+            } {
+                let accessed = unsafe { url.startAccessingSecurityScopedResource() };
+                return Ok(ScopedUrl { url, accessed });
+            }
+        }
         let mut stale = Bool::NO;
         let url = unsafe {
             NSURL::URLByResolvingBookmarkData_options_relativeToURL_bookmarkDataIsStale_error(
@@ -1427,7 +1495,10 @@ mod macos {
         }
         .map_err(|error| ns_error(&error))?;
         let _stale = stale;
-        Ok(url)
+        Ok(ScopedUrl {
+            url,
+            accessed: false,
+        })
     }
 
     pub(super) fn ns_error(error: &NSError) -> String {

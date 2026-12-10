@@ -70,6 +70,7 @@ const REVEAL_FOCUS_MAX_ATTEMPTS = 180
 
 export function ResultsScreen(props: {
   summary: ResultSummary
+  sandboxed?: boolean
   filter: Filter
   onFilter: (filter: Filter) => void
   explorerView: ExplorerViewMode
@@ -1521,8 +1522,9 @@ export function ResultsScreen(props: {
                 {props.gapTotal > props.gaps.length
                   ? `Showing the first ${props.gaps.length.toLocaleString()} of ${props.gapTotal.toLocaleString()} paths. `
                   : ''}
-                Totals exclude these paths. Grant Full Disk Access to include
-                them next scan.
+                {props.sandboxed
+                  ? 'Totals exclude these paths. System-protected folders or locations outside your granted folder access remain unreadable.'
+                  : 'Totals exclude these paths. Grant Full Disk Access to include them next scan.'}
               </p>
             </div>
           )}

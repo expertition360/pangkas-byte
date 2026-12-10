@@ -30,6 +30,8 @@ pub struct SystemInfo {
     /// "macos" | "linux" | "windows"
     pub platform: String,
     pub now_epoch_secs: u64,
+    pub sandboxed: bool,
+    pub granted_roots: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,8 +55,7 @@ fn home_path() -> String {
         .unwrap_or_default()
 }
 
-#[tauri::command]
-pub fn get_system_info() -> SystemInfo {
+pub(crate) fn current_system_info(granted_roots: Vec<String>) -> SystemInfo {
     SystemInfo {
         home_path: home_path(),
         platform: std::env::consts::OS.to_string(),
@@ -62,7 +63,16 @@ pub fn get_system_info() -> SystemInfo {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0),
+        sandboxed: crate::app_identity::is_macos_sandboxed(),
+        granted_roots,
     }
+}
+
+#[tauri::command]
+pub fn get_system_info(
+    sandbox: tauri::State<'_, crate::macos_sandbox::SandboxAccessRegistry>,
+) -> SystemInfo {
+    current_system_info(sandbox.granted_roots())
 }
 
 fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {

@@ -3,6 +3,7 @@
 pub(crate) mod app_identity;
 pub mod deletion;
 mod deletion_commands;
+pub(crate) mod macos_sandbox;
 pub mod scan;
 mod scan_commands;
 mod settings_commands;
@@ -68,18 +69,28 @@ pub fn run() {
 
     let builder = tauri::Builder::default();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-        if let Some(window) = app.get_webview_window("main") {
-            let _ = window.unminimize();
-            let _ = window.set_focus();
-        }
-    }));
+    let builder = if app_identity::is_macos_sandboxed() {
+        // macOS enforces single-instance launches for app bundles natively, and
+        // `tauri-plugin-single-instance` binds a Unix socket under `/tmp` that
+        // is blocked inside the macOS App Sandbox.
+        builder
+    } else {
+        builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
+    };
 
     builder
         .plugin(tauri_plugin_dialog::init())
         .manage(ScanRegistry::default())
+        .manage(macos_sandbox::SandboxAccessRegistry::default())
         .setup(|app| {
             app_identity::migrate_legacy_app_state(app.handle());
+            app.state::<macos_sandbox::SandboxAccessRegistry>()
+                .restore_from_app_data(app.handle());
             let main_config = app
                 .config()
                 .app
@@ -120,6 +131,7 @@ pub fn run() {
             get_system_info,
             get_settings,
             save_settings,
+            macos_sandbox::register_sandbox_grant,
         ])
         .run(tauri::generate_context!())
         .expect("error while running the Tauri application");

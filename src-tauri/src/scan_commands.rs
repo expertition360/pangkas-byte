@@ -1255,7 +1255,7 @@ pub async fn start_scan(
     // Derive security-sensitive classification anchors on the backend rather
     // than trusting IPC-supplied values.
     const DEFAULT_IPC_MAX_ENTRIES_TRIPWIRE: u64 = 50_000_000;
-    let system_info = crate::settings_commands::get_system_info();
+    let system_info = crate::settings_commands::current_system_info(Vec::new());
     options.home_path = system_info.home_path;
     options.now_epoch_secs = i64::try_from(system_info.now_epoch_secs).unwrap_or(i64::MAX);
     options.stale_secs = crate::settings_commands::clamp_stale_secs(options.stale_secs);
@@ -1402,7 +1402,7 @@ pub async fn refresh_scan_subtrees(
         MAX_IPC_PRESERVE_PREFIXES,
         "preserve_prefixes",
     )?;
-    let system_info = crate::settings_commands::get_system_info();
+    let system_info = crate::settings_commands::current_system_info(Vec::new());
     options.home_path = system_info.home_path;
     options.now_epoch_secs = i64::try_from(system_info.now_epoch_secs).unwrap_or(i64::MAX);
     options.stale_secs = crate::settings_commands::clamp_stale_secs(options.stale_secs);

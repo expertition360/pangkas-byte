@@ -12,6 +12,27 @@ pub const APP_IDENTIFIER: &str = "com.expertition360.pangkasbyte";
 /// Previous `v0.1.0` bundle identifier migrated on upgrade.
 pub const LEGACY_APP_IDENTIFIER: &str = "dev.pangkasbyte.app";
 
+/// Return `true` when running inside a macOS App Sandbox container.
+///
+/// macOS sets `APP_SANDBOX_CONTAINER_ID` for every sandboxed process
+/// (including Mac App Store builds). Unsigned open-source builds, direct
+/// notarized DMGs, Linux, and Windows return `false`.
+pub fn is_macos_sandboxed() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        is_sandbox_env_active(std::env::var_os("APP_SANDBOX_CONTAINER_ID").as_deref())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn is_sandbox_env_active(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|raw| !raw.is_empty())
+}
+
 /// Derive the sibling legacy directory when `current_dir` ends with the
 /// canonical application identifier.
 pub fn legacy_sibling_dir(current_dir: &Path) -> Option<PathBuf> {
@@ -138,6 +159,38 @@ mod tests {
             Some("pangkasbyte"),
             "bundle.publisher must remain 'pangkasbyte' so Windows v0.1.0 NSIS upgrades resolve MANUPRODUCTKEY"
         );
+        assert_eq!(
+            config
+                .pointer("/bundle/category")
+                .and_then(|value| value.as_str()),
+            Some("Utility"),
+            "bundle.category must be set for App Store validation"
+        );
+    }
+
+    #[test]
+    fn app_store_static_metadata_files_are_public_safe_and_complete() {
+        let info_plist = include_str!("../Info.plist");
+        assert!(info_plist.contains("<key>ITSAppUsesNonExemptEncryption</key>"));
+        assert!(info_plist.contains("<false/>"));
+
+        let entitlements = include_str!("../Entitlements.appstore.template.plist");
+        assert!(entitlements.contains("<key>com.apple.security.app-sandbox</key>"));
+        assert!(
+            entitlements.contains("<key>com.apple.security.files.user-selected.read-write</key>")
+        );
+        assert!(entitlements.contains("<key>com.apple.security.files.bookmarks.app-scope</key>"));
+        assert!(entitlements.contains("${APPLE_TEAM_ID}.${APP_IDENTIFIER}"));
+        assert!(entitlements.contains("<string>${APPLE_TEAM_ID}</string>"));
+    }
+
+    #[test]
+    fn sandbox_env_detection_requires_non_empty_container_id() {
+        assert!(!is_sandbox_env_active(None));
+        assert!(!is_sandbox_env_active(Some(std::ffi::OsStr::new(""))));
+        assert!(is_sandbox_env_active(Some(std::ffi::OsStr::new(
+            APP_IDENTIFIER
+        ))));
     }
 
     #[test]
