@@ -5,21 +5,38 @@
 //! notarized DMGs, Linux, and Windows), this module is an explicit no-op so
 //! non-App-Store builds require zero Apple entitlements or bookmark handling.
 
+#[cfg(any(target_os = "macos", test))]
 use crate::app_identity::{is_macos_sandboxed, is_real_file};
+#[cfg(any(target_os = "macos", test))]
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "macos")]
 use std::collections::HashMap;
+#[cfg(any(target_os = "macos", test))]
 use std::fs;
+#[cfg(any(target_os = "macos", test))]
 use std::io::Write;
-use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "macos", test))]
+use std::path::Path;
+#[cfg(target_os = "macos")]
+use std::path::PathBuf;
+#[cfg(any(target_os = "macos", test))]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(any(target_os = "macos", test))]
 use std::sync::Mutex;
+#[cfg(any(target_os = "macos", test))]
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Manager, State};
+#[cfg(target_os = "macos")]
+use tauri::Manager;
+use tauri::{AppHandle, State};
 
+#[cfg(any(target_os = "macos", test))]
 const BOOKMARKS_FILE: &str = "sandbox-bookmarks.json";
+#[cfg(any(target_os = "macos", test))]
 const MAX_PERSISTED_BOOKMARKS: usize = 64;
+#[cfg(any(target_os = "macos", test))]
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct StoredBookmark {
     path: String,
@@ -46,23 +63,24 @@ impl Drop for ActiveScopedGrant {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Default)]
 struct SandboxAccessState {
     entries: Vec<StoredBookmark>,
     session_roots: Vec<String>,
     #[cfg(target_os = "macos")]
     active_grants: HashMap<String, ActiveScopedGrant>,
-    #[cfg(not(target_os = "macos"))]
-    _platform: HashMap<String, ()>,
 }
 
 /// Managed registry of active and persisted macOS App Sandbox folder grants.
 #[derive(Default)]
 pub struct SandboxAccessRegistry {
+    #[cfg(any(target_os = "macos", test))]
     state: Mutex<SandboxAccessState>,
 }
 
 impl SandboxAccessRegistry {
+    #[cfg(any(target_os = "macos", test))]
     fn lock_state(&self) -> std::sync::MutexGuard<'_, SandboxAccessState> {
         self.state
             .lock()
@@ -71,6 +89,7 @@ impl SandboxAccessRegistry {
 
     /// Restore previously granted security-scoped bookmarks at startup when
     /// running inside a macOS App Sandbox.
+    #[cfg(target_os = "macos")]
     pub fn restore_from_app_data(&self, app: &AppHandle) {
         if !is_macos_sandboxed() {
             return;
@@ -83,6 +102,10 @@ impl SandboxAccessRegistry {
             eprintln!("component=macos_sandbox boundary=restore_bookmarks error={error}");
         }
     }
+
+    /// No-op outside macOS.
+    #[cfg(not(target_os = "macos"))]
+    pub fn restore_from_app_data(&self, _app: &AppHandle) {}
 
     #[cfg(target_os = "macos")]
     fn restore_from_path(&self, store_path: &Path) -> Result<(), String> {
@@ -129,18 +152,20 @@ impl SandboxAccessRegistry {
         Ok(())
     }
 
-    #[cfg(not(target_os = "macos"))]
-    fn restore_from_path(&self, _store_path: &Path) -> Result<(), String> {
-        Ok(())
-    }
-
     /// Return the normalized roots currently granted to this sandboxed process.
+    #[cfg(any(target_os = "macos", test))]
     pub fn granted_roots(&self) -> Vec<String> {
         if !is_macos_sandboxed() {
             return Vec::new();
         }
         let guard = self.lock_state();
         collect_granted_roots(&guard.entries, &guard.session_roots)
+    }
+
+    /// Outside macOS, sandbox grants are never used.
+    #[cfg(not(any(target_os = "macos", test)))]
+    pub fn granted_roots(&self) -> Vec<String> {
+        Vec::new()
     }
 
     #[cfg(target_os = "macos")]
@@ -182,11 +207,6 @@ impl SandboxAccessRegistry {
             }
         }
     }
-
-    #[cfg(not(target_os = "macos"))]
-    fn register_path(&self, _store_path: &Path, _raw_path: &str) -> Result<Vec<String>, String> {
-        Ok(Vec::new())
-    }
 }
 
 /// Record a user-selected directory grant inside a macOS App Sandbox build.
@@ -197,17 +217,26 @@ pub async fn register_sandbox_grant(
     sandbox: State<'_, SandboxAccessRegistry>,
     path: String,
 ) -> Result<Vec<String>, String> {
-    if !is_macos_sandboxed() {
-        return Ok(Vec::new());
+    #[cfg(target_os = "macos")]
+    {
+        if !is_macos_sandboxed() {
+            return Ok(Vec::new());
+        }
+        let store_path = app
+            .path()
+            .app_data_dir()
+            .map_err(|error| format!("cannot resolve app-data dir: {error}"))?
+            .join(BOOKMARKS_FILE);
+        sandbox.register_path(&store_path, &path)
     }
-    let store_path = app
-        .path()
-        .app_data_dir()
-        .map_err(|error| format!("cannot resolve app-data dir: {error}"))?
-        .join(BOOKMARKS_FILE);
-    sandbox.register_path(&store_path, &path)
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, sandbox, path);
+        Ok(Vec::new())
+    }
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn normalize_granted_path(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
@@ -224,10 +253,12 @@ fn normalize_granted_path(raw: &str) -> Option<String> {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn comparable_root_key(path: &str) -> String {
     path.to_ascii_lowercase()
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn upsert_bookmark_entry(entries: &mut Vec<StoredBookmark>, path: String, bookmark: String) {
     let key = comparable_root_key(&path);
     entries.retain(|existing| comparable_root_key(&existing.path) != key);
@@ -249,6 +280,7 @@ fn upsert_session_root(session_roots: &mut Vec<String>, path: String) {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn collect_granted_roots(entries: &[StoredBookmark], session_roots: &[String]) -> Vec<String> {
     let mut roots = Vec::with_capacity(entries.len() + session_roots.len());
     let mut seen = std::collections::HashSet::new();
