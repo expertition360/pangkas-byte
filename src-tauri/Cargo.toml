@@ -13,6 +13,13 @@ edition = "2021"
 name = "pangkas_byte_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+default = []
+# Opt-in feature for Mac App Store builds: uses sysinfo's App Sandbox-safe
+# backend so App Store Connect binary checks never see restricted process or
+# IOKit APIs. Default open-source builds keep full process inspection enabled.
+app-store = ["sysinfo/apple-app-store"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

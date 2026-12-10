@@ -35,6 +35,7 @@
     "desktop:dev": "tauri dev --release",
     "desktop:dev:debug": "tauri dev",
     "desktop:build": "tauri build",
+    "desktop:build:appstore": "bun scripts/build-appstore-macos.ts",
     "docs:dev": "bun --cwd docs dev",
     "docs:build": "bun --cwd docs build",
     "docs:typecheck": "bun --cwd docs typecheck",

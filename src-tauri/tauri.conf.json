@@ -29,6 +29,7 @@
   },
   "bundle": {
     "active": true,
+    "category": "Utility",
     "targets": "all",
     "publisher": "pangkasbyte",
     "icon": [
