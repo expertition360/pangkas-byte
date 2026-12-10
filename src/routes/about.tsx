@@ -47,9 +47,11 @@ function GuidePage() {
         <section className="pb-guide-access" aria-labelledby="access-heading">
           <h2 id="access-heading">If a scan shows unreadable folders</h2>
           <p>
-            On macOS, open System Settings, then go to Privacy &amp; Security
-            and Full Disk Access. Add Pangkas Byte, reopen the app, and scan
-            again.
+            On macOS, Mac App Store builds use folder permissions: choose the
+            folder or disk you want to scan to grant access. Direct macOS builds
+            outside the App Store can also grant Full Disk Access in System
+            Settings, then Privacy &amp; Security and Full Disk Access, and
+            reopen the app.
           </p>
           <p>
             On Linux and Windows, folders owned by another account or protected

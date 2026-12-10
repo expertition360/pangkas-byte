@@ -38,11 +38,17 @@ files.
 bun run desktop:dev
 ```
 
-To build a release desktop installer or bundle for your current platform:
+To build an unsigned release desktop installer or bundle for your current
+platform (no Apple Developer account or signing certificates required):
 
 ```bash
 bun run desktop:build
 ```
+
+Maintainers publishing signed, sandboxed Mac App Store packages from a local
+macOS machine use the opt-in `bun run desktop:build:appstore` script. It reads
+signing identities and provisioning profile paths from environment variables and
+writes only gitignored `*.local.*` config files.
 
 ## Run Documentation Locally
 
@@ -60,9 +66,15 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
-## macOS Full Disk Access
+## macOS Permissions
 
-If a scan reports unreadable folders on macOS, open **System Settings ->
-Privacy & Security -> Full Disk Access**, add **Pangkas Byte**, reopen the app,
-and scan again. Pangkas Byte reports unreadable paths explicitly rather than
+- **Direct builds and local source builds**: If a scan reports unreadable
+  folders on macOS, open **System Settings -> Privacy & Security -> Full Disk
+  Access**, add **Pangkas Byte**, reopen the app, and scan again.
+- **Mac App Store builds (App Sandbox)**: macOS App Sandbox uses explicit
+  folder permissions instead of Full Disk Access. Pick the folder or volume you
+  want to scan when prompted; Pangkas Byte saves a local security-scoped
+  bookmark so you do not have to re-select that folder on every launch.
+
+In both modes, Pangkas Byte reports unreadable paths explicitly rather than
 treating them as zero bytes.

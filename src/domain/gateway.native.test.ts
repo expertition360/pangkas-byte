@@ -124,6 +124,8 @@ describe('desktop scan gateway', () => {
         homePath: '/Users/demo',
         platform: 'darwin',
         nowEpochSecs: 1_700_000_000,
+        sandboxed: false,
+        grantedRoots: [],
       },
     })
     expect(invoke).toHaveBeenNthCalledWith(1, 'get_system_info')
@@ -287,6 +289,8 @@ describe('desktop scan gateway', () => {
         homePath: '/Users/demo',
         platform: 'darwin',
         nowEpochSecs: 1_700_000_000,
+        sandboxed: false,
+        grantedRoots: [],
       },
     })
 
@@ -307,5 +311,30 @@ describe('desktop scan gateway', () => {
       retainAllFiles: false,
     })
     expect(fallback).toBeNull()
+  })
+
+  it('decodes macOS App Sandbox state and granted roots from get_system_info', async () => {
+    invoke.mockImplementation((command: string) => {
+      if (command === 'get_system_info') {
+        return Promise.resolve({
+          home_path: '/Users/demo',
+          platform: 'macos',
+          now_epoch_secs: 1_700_000_000,
+          sandboxed: true,
+          granted_roots: ['/Users/demo', '/Volumes/Archive'],
+        })
+      }
+      return Promise.resolve(null)
+    })
+
+    const gateway = await resolveGateway(dependencies)
+    const info = await gateway.systemInfo()
+    expect(info).toEqual({
+      homePath: '/Users/demo',
+      platform: 'darwin',
+      nowEpochSecs: 1_700_000_000,
+      sandboxed: true,
+      grantedRoots: ['/Users/demo', '/Volumes/Archive'],
+    })
   })
 })

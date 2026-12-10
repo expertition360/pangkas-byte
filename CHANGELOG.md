@@ -7,6 +7,30 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- Opt-in local Mac App Store packaging workflow (`bun run desktop:build:appstore`,
+  `app-store` Cargo feature, `src-tauri/Info.plist`,
+  `src-tauri/Entitlements.appstore.template.plist`, and `.gitignore` rules for
+  local signing credentials and overrides) so open-source builds stay unsigned
+  with no Apple account required.
+- Runtime macOS App Sandbox support (`APP_SANDBOX_CONTAINER_ID` detection,
+  persistent security-scoped folder bookmarks, sandbox-aware scan prompts and
+  UI guidance, single-instance sandbox guard, and security-scoped Trash restore
+  handling).
+- Public Privacy Policy page at `site/public/privacy.html` linked from the site
+  footer.
+
+### Changed
+
+- Changed the application bundle identifier from `dev.pangkasbyte.app` to
+  `com.expertition360.pangkasbyte`. On first launch after upgrading from
+  `v0.1.0`, Pangkas Byte automatically migrates existing settings and deletion
+  restore history, cleans up stale legacy scan stores, and preserves the Windows
+  NSIS installer publisher key (`pangkasbyte`) for in-place upgrades. On macOS,
+  Full Disk Access is keyed to the bundle identifier, so existing users must
+  re-enable Full Disk Access once after upgrading.
+
 ## [0.1.0] - 2026-12-01
 
 ### Added

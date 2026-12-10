@@ -10,6 +10,7 @@
 //! - The cancel flag lives in [`ScanRegistry`]; its key never enters a
 //!   build artifact or log.
 
+use crate::app_identity::{dir_contains_only_entry, is_real_dir};
 use crate::scan::authority::ScanAuthorization;
 use crate::scan::classifier::RuntimeClassifierConfig;
 use crate::scan::model::ScanResult;
@@ -937,6 +938,126 @@ fn scan_store_directory(app: &AppHandle) -> Result<PathBuf, String> {
         .join("scans"))
 }
 
+/// Reclaim dead SQLite scan stores left behind in a legacy (`v0.1.0`) app-cache
+/// directory. Active instance directories locked by a running legacy process,
+/// symlinks, and unknown files are left untouched.
+pub(crate) fn cleanup_legacy_cache_dir(legacy_cache_dir: &Path) -> Result<bool, String> {
+    if !is_real_dir(legacy_cache_dir).map_err(|error| error.to_string())? {
+        return Ok(false);
+    }
+
+    let legacy_scans_dir = legacy_cache_dir.join("scans");
+    if !is_real_dir(&legacy_scans_dir).map_err(|error| error.to_string())? {
+        let _ = fs::remove_dir(legacy_cache_dir);
+        return Ok(false);
+    }
+
+    let mut removed_any = false;
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(&legacy_scans_dir).map_err(|error| error.to_string())? {
+        entries.push(entry.map_err(|error| error.to_string())?.path());
+    }
+    entries.sort();
+
+    for path in entries {
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        if metadata.file_type().is_dir() && file_name.starts_with(INSTANCE_DIR_PREFIX) {
+            if cleanup_dead_legacy_instance_dir(&path) {
+                removed_any = true;
+            }
+            continue;
+        }
+        if metadata.file_type().is_file() && cleanup_legacy_store_artifact(&path)? {
+            removed_any = true;
+        }
+    }
+
+    let _ = fs::remove_dir(&legacy_scans_dir);
+    let _ = fs::remove_dir(legacy_cache_dir);
+    Ok(removed_any)
+}
+
+fn cleanup_dead_legacy_instance_dir(dir: &Path) -> bool {
+    let lock_path = dir.join(INSTANCE_LOCK_FILE);
+    match fs::symlink_metadata(&lock_path) {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(_) => return false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
+    let Ok(lock_file) = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+    else {
+        return false;
+    };
+    if lock_file.try_lock().is_err() {
+        return false;
+    }
+
+    let mut removed_any = false;
+    let mut children = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            children.push(entry.path());
+        }
+    }
+    children.sort();
+
+    for path in children {
+        if path == lock_path {
+            continue;
+        }
+        if let Ok(true) = cleanup_legacy_store_artifact(&path) {
+            removed_any = true;
+        }
+    }
+
+    drop(lock_file);
+    if dir_contains_only_entry(dir, INSTANCE_LOCK_FILE) {
+        let _ = fs::remove_file(&lock_path);
+        if fs::remove_dir(dir).is_ok() {
+            removed_any = true;
+        }
+    }
+    removed_any
+}
+
+fn cleanup_legacy_store_artifact(path: &Path) -> Result<bool, String> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.to_string()),
+    };
+    if !metadata.file_type().is_file() {
+        return Ok(false);
+    }
+
+    if path.extension().and_then(|extension| extension.to_str()) == Some("sqlite") {
+        remove_store_files(path)?;
+        return Ok(true);
+    }
+
+    if sidecar_base(path).is_some() {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+
+    Ok(false)
+}
+
 fn cleanup_stale_stores(directory: &Path, keep: &Path) -> Result<(), String> {
     fs::create_dir_all(directory).map_err(|error| error.to_string())?;
     let keep_dir = keep.parent();
@@ -1134,7 +1255,7 @@ pub async fn start_scan(
     // Derive security-sensitive classification anchors on the backend rather
     // than trusting IPC-supplied values.
     const DEFAULT_IPC_MAX_ENTRIES_TRIPWIRE: u64 = 50_000_000;
-    let system_info = crate::settings_commands::get_system_info();
+    let system_info = crate::settings_commands::current_system_info(Vec::new());
     options.home_path = system_info.home_path;
     options.now_epoch_secs = i64::try_from(system_info.now_epoch_secs).unwrap_or(i64::MAX);
     options.stale_secs = crate::settings_commands::clamp_stale_secs(options.stale_secs);
@@ -1281,7 +1402,7 @@ pub async fn refresh_scan_subtrees(
         MAX_IPC_PRESERVE_PREFIXES,
         "preserve_prefixes",
     )?;
-    let system_info = crate::settings_commands::get_system_info();
+    let system_info = crate::settings_commands::current_system_info(Vec::new());
     options.home_path = system_info.home_path;
     options.now_epoch_secs = i64::try_from(system_info.now_epoch_secs).unwrap_or(i64::MAX);
     options.stale_secs = crate::settings_commands::clamp_stale_secs(options.stale_secs);
@@ -2186,6 +2307,79 @@ mod tests {
         assert!(registry
             .validate_review_token(&token_before_begin, "scan-1", &path_target_reordered)
             .is_err());
+    }
+
+    #[test]
+    fn cleanup_legacy_cache_dir_reclaims_dead_stores_and_respects_live_locks_and_unknown_files() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let legacy_cache = temp.path().join(crate::app_identity::LEGACY_APP_IDENTIFIER);
+        let legacy_scans = legacy_cache.join("scans");
+        let dead_instance = legacy_scans.join("instance-100-dead");
+        let live_instance = legacy_scans.join("instance-200-live");
+        fs::create_dir_all(&dead_instance).expect("dead dir");
+        fs::create_dir_all(&live_instance).expect("live dir");
+
+        let loose_db = legacy_scans.join("loose.sqlite");
+        fs::write(&loose_db, b"db").expect("loose db");
+        fs::write(legacy_scans.join("loose.sqlite-wal"), b"wal").expect("loose wal");
+        fs::write(legacy_scans.join("orphan.sqlite-shm"), b"shm").expect("orphan shm");
+
+        let dead_db = dead_instance.join("scan.sqlite");
+        fs::write(&dead_db, b"dead").expect("dead db");
+        fs::write(dead_instance.join("scan.sqlite-wal"), b"dead-wal").expect("dead wal");
+        fs::write(dead_instance.join(INSTANCE_LOCK_FILE), b"").expect("dead lock");
+
+        let live_db = live_instance.join("active.sqlite");
+        fs::write(&live_db, b"live").expect("live db");
+        let live_lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(live_instance.join(INSTANCE_LOCK_FILE))
+            .expect("open live lock");
+        live_lock.lock().expect("lock live instance");
+
+        let unknown_file = legacy_scans.join("notes.txt");
+        fs::write(&unknown_file, b"keep").expect("unknown");
+
+        assert!(cleanup_legacy_cache_dir(&legacy_cache).expect("cleanup while live"));
+        assert!(!loose_db.exists());
+        assert!(!legacy_scans.join("loose.sqlite-wal").exists());
+        assert!(!legacy_scans.join("orphan.sqlite-shm").exists());
+        assert!(!dead_instance.exists());
+        assert!(live_db.exists());
+        assert!(unknown_file.exists());
+
+        // Releasing the live lock and removing the unknown file lets the legacy
+        // cache tree collapse completely.
+        drop(live_lock);
+        fs::remove_file(&unknown_file).expect("remove unknown");
+        assert!(cleanup_legacy_cache_dir(&legacy_cache).expect("cleanup after release"));
+        assert!(!live_instance.exists());
+        assert!(!legacy_scans.exists());
+        assert!(!legacy_cache.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_legacy_cache_dir_ignores_symlinked_cache_root_and_store_files() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let outside = temp.path().join("outside.sqlite");
+        fs::write(&outside, b"important").expect("outside db");
+
+        let legacy_cache = temp.path().join(crate::app_identity::LEGACY_APP_IDENTIFIER);
+        let legacy_scans = legacy_cache.join("scans");
+        fs::create_dir_all(&legacy_scans).expect("mkdir scans");
+        std::os::unix::fs::symlink(&outside, legacy_scans.join("linked.sqlite")).expect("symlink");
+
+        assert!(!cleanup_legacy_cache_dir(&legacy_cache).expect("skip symlinked store"));
+        assert!(outside.exists());
+
+        let symlinked_root = temp.path().join("symlinked-legacy");
+        std::os::unix::fs::symlink(&legacy_cache, &symlinked_root).expect("symlink root");
+        assert!(!cleanup_legacy_cache_dir(&symlinked_root).expect("skip symlinked root"));
+        assert!(outside.exists());
     }
 
     #[test]

@@ -4,9 +4,10 @@
 //! two user knobs exist in v0.1 (staleness seconds, large-file bytes);
 //! everything else is rule-pack data or code.
 
+use crate::app_identity::{is_real_dir, is_real_file};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -29,6 +30,8 @@ pub struct SystemInfo {
     /// "macos" | "linux" | "windows"
     pub platform: String,
     pub now_epoch_secs: u64,
+    pub sandboxed: bool,
+    pub granted_roots: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,8 +55,7 @@ fn home_path() -> String {
         .unwrap_or_default()
 }
 
-#[tauri::command]
-pub fn get_system_info() -> SystemInfo {
+pub(crate) fn current_system_info(granted_roots: Vec<String>) -> SystemInfo {
     SystemInfo {
         home_path: home_path(),
         platform: std::env::consts::OS.to_string(),
@@ -61,7 +63,16 @@ pub fn get_system_info() -> SystemInfo {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0),
+        sandboxed: crate::app_identity::is_macos_sandboxed(),
+        granted_roots,
     }
+}
+
+#[tauri::command]
+pub fn get_system_info(
+    sandbox: tauri::State<'_, crate::macos_sandbox::SandboxAccessRegistry>,
+) -> SystemInfo {
+    current_system_info(sandbox.granted_roots())
 }
 
 fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -145,8 +156,62 @@ fn load_settings(path: &Path) -> Result<UserSettings, String> {
     })
 }
 
+/// Migrate `settings.json` from a legacy (`v0.1.0`) app-config directory into
+/// the canonical app-config directory when no canonical settings file exists yet.
+pub(crate) fn migrate_legacy_settings(
+    current_config_dir: &Path,
+    legacy_config_dir: &Path,
+) -> Result<bool, String> {
+    if current_config_dir == legacy_config_dir {
+        return Ok(false);
+    }
+    if !is_real_dir(legacy_config_dir).map_err(|err| err.to_string())? {
+        return Ok(false);
+    }
+    let legacy_path = legacy_config_dir.join("settings.json");
+    if !is_real_file(&legacy_path).map_err(|err| err.to_string())? {
+        return Ok(false);
+    }
+
+    let _guard = settings_lock()?;
+    let current_path = current_config_dir.join("settings.json");
+    match fs::symlink_metadata(&current_path) {
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+
+    let content = fs::read_to_string(&legacy_path).map_err(|err| err.to_string())?;
+    let parsed: UserSettings = serde_json::from_str(&content)
+        .map_err(|err| format!("legacy settings file is invalid JSON: {err}"))?;
+    let defaults = UserSettings::default();
+    let migrated = UserSettings {
+        stale_secs: validate_u64(
+            parsed.stale_secs,
+            MIN_STALE_SECS,
+            MAX_STALE_SECS,
+            defaults.stale_secs,
+        ),
+        large_bytes: validate_u64(
+            parsed.large_bytes,
+            MIN_LARGE_BYTES,
+            MAX_LARGE_BYTES,
+            defaults.large_bytes,
+        ),
+    };
+
+    persist_settings_locked(&current_path, &migrated)?;
+    let _ = fs::remove_file(&legacy_path);
+    let _ = fs::remove_dir(legacy_config_dir);
+    Ok(true)
+}
+
 fn persist_settings(path: &Path, settings: &UserSettings) -> Result<(), String> {
     let _guard = settings_lock()?;
+    persist_settings_locked(path, settings)
+}
+
+fn persist_settings_locked(path: &Path, settings: &UserSettings) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| err.to_string())?;
         #[cfg(unix)]
@@ -298,6 +363,95 @@ mod tests {
 
         assert_eq!(actual.stale_secs, expected.stale_secs);
         assert_eq!(actual.large_bytes, expected.large_bytes);
+    }
+
+    #[test]
+    fn legacy_settings_migrate_once_and_clean_up_empty_legacy_dir() {
+        let temp = TempDir::new("legacy-migrate");
+        let legacy_dir = temp.0.join(crate::app_identity::LEGACY_APP_IDENTIFIER);
+        let current_dir = temp.0.join(crate::app_identity::APP_IDENTIFIER);
+        fs::create_dir_all(&legacy_dir).expect("mkdir legacy");
+        let legacy_file = legacy_dir.join("settings.json");
+        fs::write(
+            &legacy_file,
+            format!(
+                r#"{{"stale_secs":{},"large_bytes":0}}"#,
+                DEFAULT_STALE_SECS * 2
+            ),
+        )
+        .expect("write legacy");
+
+        assert!(migrate_legacy_settings(&current_dir, &legacy_dir).expect("migrate"));
+        let loaded = load_settings(&current_dir.join("settings.json")).expect("load migrated");
+        assert_eq!(loaded.stale_secs, DEFAULT_STALE_SECS * 2);
+        assert_eq!(loaded.large_bytes, DEFAULT_LARGE_BYTES);
+        assert!(!legacy_file.exists());
+        assert!(!legacy_dir.exists());
+
+        assert!(!migrate_legacy_settings(&current_dir, &legacy_dir).expect("idempotent"));
+    }
+
+    #[test]
+    fn legacy_settings_do_not_overwrite_existing_canonical_settings() {
+        let temp = TempDir::new("legacy-canonical-wins");
+        let legacy_dir = temp.0.join(crate::app_identity::LEGACY_APP_IDENTIFIER);
+        let current_dir = temp.0.join(crate::app_identity::APP_IDENTIFIER);
+        fs::create_dir_all(&legacy_dir).expect("mkdir legacy");
+        let legacy_settings = UserSettings {
+            stale_secs: DEFAULT_STALE_SECS * 3,
+            large_bytes: DEFAULT_LARGE_BYTES * 3,
+        };
+        let current_settings = UserSettings {
+            stale_secs: DEFAULT_STALE_SECS * 2,
+            large_bytes: DEFAULT_LARGE_BYTES * 2,
+        };
+        persist_settings(&legacy_dir.join("settings.json"), &legacy_settings).expect("legacy");
+        persist_settings(&current_dir.join("settings.json"), &current_settings).expect("current");
+
+        assert!(!migrate_legacy_settings(&current_dir, &legacy_dir).expect("skip"));
+        let actual = load_settings(&current_dir.join("settings.json")).expect("load current");
+        assert_eq!(actual.stale_secs, current_settings.stale_secs);
+        assert_eq!(actual.large_bytes, current_settings.large_bytes);
+        assert!(legacy_dir.join("settings.json").exists());
+    }
+
+    #[test]
+    fn corrupt_legacy_settings_return_error_without_deleting_legacy_file() {
+        let temp = TempDir::new("legacy-corrupt");
+        let legacy_dir = temp.0.join(crate::app_identity::LEGACY_APP_IDENTIFIER);
+        let current_dir = temp.0.join(crate::app_identity::APP_IDENTIFIER);
+        fs::create_dir_all(&legacy_dir).expect("mkdir legacy");
+        let legacy_file = legacy_dir.join("settings.json");
+        fs::write(&legacy_file, "{not valid json").expect("write corrupt");
+
+        let error = migrate_legacy_settings(&current_dir, &legacy_dir).expect_err("corrupt error");
+        assert!(error.contains("invalid JSON"));
+        assert!(legacy_file.exists());
+        assert!(!current_dir.join("settings.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_settings_migration_ignores_symlinks() {
+        let temp = TempDir::new("legacy-symlink");
+        let outside = temp.0.join("outside-settings.json");
+        fs::write(
+            &outside,
+            format!(
+                r#"{{"stale_secs":{},"large_bytes":{}}}"#,
+                DEFAULT_STALE_SECS * 2,
+                DEFAULT_LARGE_BYTES * 2
+            ),
+        )
+        .expect("write outside");
+        let legacy_dir = temp.0.join(crate::app_identity::LEGACY_APP_IDENTIFIER);
+        let current_dir = temp.0.join(crate::app_identity::APP_IDENTIFIER);
+        fs::create_dir_all(&legacy_dir).expect("mkdir legacy");
+        std::os::unix::fs::symlink(&outside, legacy_dir.join("settings.json")).expect("symlink");
+
+        assert!(!migrate_legacy_settings(&current_dir, &legacy_dir).expect("skip symlink"));
+        assert!(!current_dir.join("settings.json").exists());
+        assert!(outside.exists());
     }
 
     struct TempDir(PathBuf);

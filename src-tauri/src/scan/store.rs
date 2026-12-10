@@ -1708,7 +1708,10 @@ mod tests {
     #[test]
     fn quota_for_nonexistent_nested_cache_path_uses_nearest_existing_ancestor() {
         let temp = tempdir().expect("tempdir");
-        let fresh_install_scans_dir = temp.path().join("dev.pangkasbyte.app").join("scans");
+        let fresh_install_scans_dir = temp
+            .path()
+            .join(crate::app_identity::APP_IDENTIFIER)
+            .join("scans");
         assert!(!fresh_install_scans_dir.exists());
 
         let quota = StoreQuota::for_path(&fresh_install_scans_dir)

@@ -2941,7 +2941,10 @@ mod tests {
 
         // App-owned runtime directories passed via with_protected_paths are protected
         // without blocking sibling caches.
-        let app_cache = temp.path().join("Library/Caches/dev.pangkasbyte.app");
+        let app_cache = temp
+            .path()
+            .join("Library/Caches")
+            .join(crate::app_identity::APP_IDENTIFIER);
         let rules_with_app = rules.with_protected_paths([app_cache.clone()]);
         assert!(rules_with_app.is_protected(&app_cache.join("scans/active.sqlite")));
         assert!(!rules_with_app.is_protected(&temp.path().join("Library/Caches/pip/wheel.whl")));

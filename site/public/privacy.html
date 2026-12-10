@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Privacy Policy | Pangkas Byte</title>
+    <meta
+      name="description"
+      content="Pangkas Byte is a 100% local desktop disk usage analyzer and safe cleanup utility. It collects no personal data, sends no telemetry, and keeps all scan data on your machine."
+    />
+    <link
+      rel="canonical"
+      href="https://pangkasbyte.expertition360.com/privacy.html"
+    />
+    <link rel="icon" type="image/png" href="/assets/brand/favicon.png" />
+
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Bitter:wght@600;700&family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to main content</a>
+
+    <header class="site-header">
+      <div class="container header-inner">
+        <a class="brand-link" href="/" aria-label="Pangkas Byte home">
+          <img
+            class="brand-logo"
+            src="/assets/brand/pangkas-byte-logo-on-light.webp"
+            alt="Pangkas Byte"
+            width="142"
+            height="30"
+          />
+        </a>
+        <nav class="site-nav" aria-label="Primary navigation">
+          <a href="/#walkthrough">Demo</a>
+          <a href="/#receipts">Receipts</a>
+          <a href="/#compare">Compare</a>
+          <a href="/#install">Install</a>
+          <a href="/#architecture">How it works</a>
+        </nav>
+        <div class="header-actions">
+          <a
+            class="btn btn-outline btn-sm"
+            href="https://github.com/expertition360/pangkas-byte"
+            target="_blank"
+            rel="noopener noreferrer"
+            >GitHub</a
+          >
+          <a
+            class="btn btn-primary btn-sm"
+            href="https://github.com/expertition360/pangkas-byte/releases/latest"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Download</a
+          >
+        </div>
+      </div>
+    </header>
+
+    <main id="main" class="section">
+      <div class="container" style="max-width: 720px">
+        <h1
+          style="
+            font-size: clamp(2rem, 4vw, 2.75rem);
+            line-height: 1.15;
+            margin-bottom: 0.75rem;
+          "
+        >
+          Privacy Policy
+        </h1>
+        <p
+          style="
+            color: var(--color-ink-muted);
+            font-size: 0.9375rem;
+            margin-bottom: 2rem;
+          "
+        >
+          Effective date: December 10, 2026 &middot; Applies to Pangkas Byte
+          (<span class="mono">com.expertition360.pangkasbyte</span>)
+        </p>
+
+        <section style="margin-bottom: 2rem">
+          <h2 style="font-size: 1.35rem; margin-bottom: 0.5rem">Summary</h2>
+          <p style="color: var(--color-ink-secondary)">
+            Pangkas Byte is a local-only desktop application. It does not
+            collect, transmit, sell, or share personal information, file names,
+            directory paths, crash reports, analytics, or usage telemetry.
+          </p>
+        </section>
+
+        <section style="margin-bottom: 2rem">
+          <h2 style="font-size: 1.35rem; margin-bottom: 0.5rem">
+            Data Stored on Your Device
+          </h2>
+          <p style="color: var(--color-ink-secondary); margin-bottom: 0.75rem">
+            To analyze disk usage and let you restore cleaned batches, Pangkas
+            Byte writes only local files inside your operating system's
+            application data and cache directories:
+          </p>
+          <ul
+            style="
+              color: var(--color-ink-secondary);
+              padding-left: 1.25rem;
+              display: grid;
+              gap: 0.5rem;
+            "
+          >
+            <li>
+              <strong>Scan indexes:</strong> Temporary SQLite databases storing
+              file metadata (paths, sizes, timestamps, and rule verdicts) for
+              the active scan. File contents are never read or uploaded.
+            </li>
+            <li>
+              <strong>Preferences:</strong> Your configured large-file and
+              staleness thresholds (<span class="mono">settings.json</span>).
+            </li>
+            <li>
+              <strong>Cleanup restore receipts:</strong> A local journal
+              recording items moved to your operating system Trash so you can
+              restore the last cleanup batch until Trash is emptied.
+            </li>
+            <li>
+              <strong>macOS folder access bookmarks (App Store builds):</strong>
+              macOS security-scoped bookmarks for folders or volumes you
+              explicitly select, stored locally so you do not have to re-select
+              them on every launch.
+            </li>
+          </ul>
+        </section>
+
+        <section style="margin-bottom: 2rem">
+          <h2 style="font-size: 1.35rem; margin-bottom: 0.5rem">
+            Network Access and Third Parties
+          </h2>
+          <p style="color: var(--color-ink-secondary)">
+            The Pangkas Byte desktop application operates completely offline and
+            makes no network requests. It includes no advertising SDKs, no
+            third-party analytics, and no user account system.
+          </p>
+        </section>
+
+        <section style="margin-bottom: 2rem">
+          <h2 style="font-size: 1.35rem; margin-bottom: 0.5rem">
+            Filesystem Permissions
+          </h2>
+          <p style="color: var(--color-ink-secondary)">
+            Pangkas Byte inspects only the folders or disks you choose to scan.
+            It never modifies or deletes files automatically; every cleanup
+            requires explicit review and confirmation, and defaults to moving
+            items to your operating system Trash.
+          </p>
+        </section>
+
+        <section style="margin-bottom: 2.5rem">
+          <h2 style="font-size: 1.35rem; margin-bottom: 0.5rem">
+            Open Source and Contact
+          </h2>
+          <p style="color: var(--color-ink-secondary)">
+            Pangkas Byte is open source under MIT OR Apache-2.0. You can inspect
+            the source code or report privacy and security questions through
+            <a
+              href="https://github.com/expertition360/pangkas-byte"
+              target="_blank"
+              rel="noopener noreferrer"
+              >GitHub</a
+            >
+            and our
+            <a
+              href="https://github.com/expertition360/pangkas-byte/blob/main/SECURITY.md"
+              target="_blank"
+              rel="noopener noreferrer"
+              >Security Policy</a
+            >.
+          </p>
+        </section>
+
+        <a class="btn btn-outline" href="/">Back to Pangkas Byte</a>
+      </div>
+    </main>
+
+    <footer class="site-footer on-dark">
+      <div class="container footer-inner">
+        <div class="footer-brand">
+          <img
+            src="/assets/brand/pangkas-byte-logo-on-dark.webp"
+            alt="Pangkas Byte"
+            width="132"
+            height="28"
+          />
+          <p>
+            Open-source (MIT / Apache-2.0) desktop utility built by
+            <a
+              href="https://expertition360.com/"
+              target="_blank"
+              rel="noopener noreferrer"
+              style="color: #f2f5f7"
+              >Expertition360</a
+            >.
+          </p>
+        </div>
+        <div class="footer-links">
+          <a href="/privacy.html">Privacy</a>
+          <a
+            href="https://github.com/expertition360/pangkas-byte"
+            target="_blank"
+            rel="noopener noreferrer"
+            >GitHub</a
+          >
+          <a
+            href="https://github.com/expertition360/pangkas-byte/releases/latest"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Releases</a
+          >
+          <a
+            href="https://github.com/expertition360/pangkas-byte/blob/main/SECURITY.md"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Security</a
+          >
+          <a
+            href="https://expertition360.com/"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Expertition360</a
+          >
+        </div>
+      </div>
+    </footer>
+  </body>
+</html>

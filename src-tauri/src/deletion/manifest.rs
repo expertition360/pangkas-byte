@@ -4,13 +4,14 @@
 //! for each batch, so each state transition can be flushed before execution
 //! continues without replacing the manifest file in place.
 
+use crate::app_identity::{dir_contains_only_entry, is_real_dir, is_real_file};
 use crate::deletion::ports::{TrashPreparation, TrashReceipt};
 use crate::scan::authority::ItemKind;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -531,6 +532,142 @@ fn ensure_manifest_file(path: &Path) -> Result<(), String> {
     let file = options.open(path).map_err(|error| error.to_string())?;
     file.sync_all().map_err(|error| error.to_string())?;
     sync_parent_directory(path)
+}
+
+/// Return `true` when `dir` is a real directory that currently holds at least
+/// one manifest file (`deletions.jsonl` or `deletion-manifest.jsonl`).
+pub fn has_manifest_files(dir: &Path) -> bool {
+    matches!(is_real_dir(dir), Ok(true))
+        && (matches!(is_real_file(&dir.join(MANIFEST_FILE)), Ok(true))
+            || matches!(is_real_file(&dir.join(LEGACY_MANIFEST_FILE)), Ok(true)))
+}
+
+/// Merge any deletion restore journals from a legacy (`v0.1.0`) app-data
+/// directory into the canonical app-data directory.
+///
+/// Canonical records win on duplicate batch IDs. Symlinks and locked legacy
+/// manifests (owned by a live legacy instance) are skipped cleanly.
+pub fn migrate_legacy_data_dir(
+    current_data_dir: &Path,
+    legacy_data_dir: &Path,
+) -> Result<bool, String> {
+    if current_data_dir == legacy_data_dir {
+        return Ok(false);
+    }
+    if !is_real_dir(legacy_data_dir).map_err(|error| error.to_string())? {
+        return Ok(false);
+    }
+
+    let legacy_v1 = legacy_data_dir.join(LEGACY_MANIFEST_FILE);
+    let legacy_v2 = legacy_data_dir.join(MANIFEST_FILE);
+    if !is_real_file(&legacy_v1).map_err(|error| error.to_string())?
+        && !is_real_file(&legacy_v2).map_err(|error| error.to_string())?
+    {
+        return Ok(false);
+    }
+
+    fs::create_dir_all(current_data_dir).map_err(|error| error.to_string())?;
+    restrict_dir_permissions(current_data_dir);
+
+    let current_manifest = Manifest {
+        path: current_data_dir.join(MANIFEST_FILE),
+        lock_path: current_data_dir.join(MANIFEST_LOCK_FILE),
+    };
+    let _current_lock = current_manifest.acquire_exclusive_lock()?;
+
+    let legacy_lock_path = legacy_data_dir.join(MANIFEST_LOCK_FILE);
+    match fs::symlink_metadata(&legacy_lock_path) {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => return Ok(false),
+        Err(error) => return Err(error.to_string()),
+    }
+
+    let mut legacy_lock_options = OpenOptions::new();
+    legacy_lock_options
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true);
+    configure_private_file_mode(&mut legacy_lock_options);
+    let legacy_lock = legacy_lock_options
+        .open(&legacy_lock_path)
+        .map_err(|error| error.to_string())?;
+    match legacy_lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Ok(false),
+        Err(TryLockError::Error(error)) => return Err(error.to_string()),
+    }
+
+    let legacy_v1_present = is_real_file(&legacy_v1).map_err(|error| error.to_string())?;
+    let legacy_v2_present = is_real_file(&legacy_v2).map_err(|error| error.to_string())?;
+    if !legacy_v1_present && !legacy_v2_present {
+        return Ok(false);
+    }
+
+    let current_v1 = current_data_dir.join(LEGACY_MANIFEST_FILE);
+    let current_v2 = current_manifest.path;
+    let current_v1_present = is_real_file(&current_v1).map_err(|error| error.to_string())?;
+    let current_v2_present = is_real_file(&current_v2).map_err(|error| error.to_string())?;
+
+    if legacy_v1_present {
+        repair_partial_tail(&legacy_v1)?;
+    }
+    if legacy_v2_present {
+        repair_partial_tail(&legacy_v2)?;
+    }
+    if current_v1_present {
+        repair_partial_tail(&current_v1)?;
+    }
+    if current_v2_present {
+        repair_partial_tail(&current_v2)?;
+    }
+
+    let mut records_by_id = HashMap::new();
+    let mut order = Vec::new();
+    for (present, source) in [
+        (legacy_v1_present, legacy_v1.as_path()),
+        (legacy_v2_present, legacy_v2.as_path()),
+        (current_v1_present, current_v1.as_path()),
+        (current_v2_present, current_v2.as_path()),
+    ] {
+        if !present {
+            continue;
+        }
+        for record in load_latest(source)? {
+            if !records_by_id.contains_key(&record.id) {
+                order.push(record.id.clone());
+            }
+            // Later sources take precedence so canonical records win on collision.
+            records_by_id.insert(record.id.clone(), record);
+        }
+    }
+
+    let merged = order
+        .into_iter()
+        .filter_map(|id| records_by_id.remove(&id))
+        .collect::<Vec<_>>();
+
+    rewrite_snapshots(&current_v2, &merged)?;
+
+    if current_v1_present {
+        fs::remove_file(&current_v1).map_err(|error| error.to_string())?;
+    }
+    if legacy_v1_present {
+        fs::remove_file(&legacy_v1).map_err(|error| error.to_string())?;
+    }
+    if legacy_v2_present {
+        fs::remove_file(&legacy_v2).map_err(|error| error.to_string())?;
+    }
+    let _ = sync_parent_directory(&legacy_v2);
+
+    drop(legacy_lock);
+    if dir_contains_only_entry(legacy_data_dir, MANIFEST_LOCK_FILE) {
+        let _ = fs::remove_file(&legacy_lock_path);
+    }
+    let _ = fs::remove_dir(legacy_data_dir);
+    Ok(true)
 }
 
 fn migrate_legacy_manifest(path: &Path, legacy_path: &Path) -> Result<(), String> {
@@ -1210,5 +1347,147 @@ mod tests {
             retained.last().map(|r| r.id.as_str()),
             Some("unresolved-59")
         );
+    }
+
+    #[test]
+    fn migrate_legacy_data_dir_merges_manifests_with_canonical_precedence_and_cleans_empty_dir() {
+        let temp = tempdir().expect("tempdir");
+        let legacy_dir = temp.path().join(crate::app_identity::LEGACY_APP_IDENTIFIER);
+        let current_dir = temp.path().join(crate::app_identity::APP_IDENTIFIER);
+
+        // Seed legacy v1 + v2 records (including one batch ID that also exists canonically).
+        fs::create_dir_all(&legacy_dir).expect("mkdir legacy");
+        fs::write(
+            legacy_dir.join(LEGACY_MANIFEST_FILE),
+            "{\"id\":\"v1-only\",\"epoch_secs\":1,\"mode\":\"Trash\",\"originals\":[\"/tmp/v1\"]}\n",
+        )
+        .expect("legacy v1");
+        append_snapshot(
+            &legacy_dir.join(MANIFEST_FILE),
+            &BatchRecord {
+                version: MANIFEST_VERSION,
+                id: "v2-legacy".to_owned(),
+                created_epoch_secs: 2,
+                mode: JournalMode::Trash,
+                group_id: None,
+                items: vec![pending_item("/tmp/v2-legacy")],
+            },
+        )
+        .expect("legacy v2");
+        append_snapshot(
+            &legacy_dir.join(MANIFEST_FILE),
+            &BatchRecord {
+                version: MANIFEST_VERSION,
+                id: "shared-id".to_owned(),
+                created_epoch_secs: 3,
+                mode: JournalMode::Trash,
+                group_id: None,
+                items: vec![pending_item("/tmp/from-legacy")],
+            },
+        )
+        .expect("legacy shared");
+
+        let current = Manifest::open(&current_dir).expect("open current");
+        append_snapshot(
+            &current.path,
+            &BatchRecord {
+                version: MANIFEST_VERSION,
+                id: "shared-id".to_owned(),
+                created_epoch_secs: 4,
+                mode: JournalMode::Trash,
+                group_id: None,
+                items: vec![pending_item("/tmp/from-canonical")],
+            },
+        )
+        .expect("canonical shared");
+        assert!(has_manifest_files(&legacy_dir));
+
+        assert!(migrate_legacy_data_dir(&current_dir, &legacy_dir).expect("migrate"));
+        assert!(!legacy_dir.exists());
+        assert!(!has_manifest_files(&legacy_dir));
+
+        let records = Manifest::open(&current_dir)
+            .expect("reopen")
+            .list()
+            .expect("list");
+        let ids = records.iter().map(|r| r.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids, vec!["v1-only", "v2-legacy", "shared-id"]);
+        let shared = records
+            .iter()
+            .find(|r| r.id == "shared-id")
+            .expect("shared record");
+        assert_eq!(
+            shared.items[0].original_path,
+            PathBuf::from("/tmp/from-canonical")
+        );
+    }
+
+    #[test]
+    fn migrate_legacy_data_dir_defers_while_legacy_lock_is_held_and_preserves_unknown_files() {
+        let temp = tempdir().expect("tempdir");
+        let legacy_dir = temp.path().join(crate::app_identity::LEGACY_APP_IDENTIFIER);
+        let current_dir = temp.path().join(crate::app_identity::APP_IDENTIFIER);
+
+        let legacy_manifest = Manifest::open(&legacy_dir).expect("legacy manifest");
+        let record = legacy_manifest
+            .operation()
+            .expect("op")
+            .begin(JournalMode::Trash, vec![pending_item("/tmp/deferred")])
+            .expect("begin");
+        let user_note = legacy_dir.join("keep-me.txt");
+        fs::write(&user_note, "preserve").expect("note");
+
+        // Hold legacy lock to simulate a running v0.1.0 instance.
+        let held_lock = legacy_manifest.acquire_exclusive_lock().expect("lock");
+        assert!(!migrate_legacy_data_dir(&current_dir, &legacy_dir).expect("defer"));
+        assert!(has_manifest_files(&legacy_dir));
+        assert!(Manifest::open(&current_dir)
+            .expect("current")
+            .list()
+            .expect("empty")
+            .is_empty());
+        drop(held_lock);
+
+        // Once unlocked, migration completes without deleting unrelated files.
+        assert!(migrate_legacy_data_dir(&current_dir, &legacy_dir).expect("migrate"));
+        let migrated = Manifest::open(&current_dir)
+            .expect("current")
+            .list()
+            .expect("list");
+        assert_eq!(migrated.len(), 1);
+        assert_eq!(migrated[0].id, record.id);
+        assert!(user_note.exists());
+        assert!(!has_manifest_files(&legacy_dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migrate_legacy_data_dir_ignores_symlinked_legacy_manifest() {
+        let temp = tempdir().expect("tempdir");
+        let outside_dir = temp.path().join("outside");
+        fs::create_dir_all(&outside_dir).expect("mkdir outside");
+        let outside_file = outside_dir.join(MANIFEST_FILE);
+        append_snapshot(
+            &outside_file,
+            &BatchRecord {
+                version: MANIFEST_VERSION,
+                id: "outside-id".to_owned(),
+                created_epoch_secs: 1,
+                mode: JournalMode::Trash,
+                group_id: None,
+                items: vec![pending_item("/tmp/outside")],
+            },
+        )
+        .expect("outside snapshot");
+
+        let legacy_dir = temp.path().join(crate::app_identity::LEGACY_APP_IDENTIFIER);
+        let current_dir = temp.path().join(crate::app_identity::APP_IDENTIFIER);
+        fs::create_dir_all(&legacy_dir).expect("mkdir legacy");
+        std::os::unix::fs::symlink(&outside_file, legacy_dir.join(MANIFEST_FILE)).expect("symlink");
+
+        assert!(!has_manifest_files(&legacy_dir));
+        assert!(!migrate_legacy_data_dir(&current_dir, &legacy_dir).expect("skip symlink"));
+        assert!(outside_file.exists());
+        assert!(!current_dir.exists());
     }
 }

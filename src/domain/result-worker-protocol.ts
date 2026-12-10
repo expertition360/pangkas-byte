@@ -607,6 +607,8 @@ const ResultWorkerCommandSchema = Schema.Union([
       homePath: Schema.String,
       platform: Schema.Literals(['darwin', 'linux', 'win32']),
       nowEpochSecs: Schema.Int,
+      sandboxed: Schema.optional(Schema.Boolean),
+      grantedRoots: Schema.optional(Schema.Array(Schema.String)),
     }),
     settings: Schema.Struct({
       staleDays: Schema.Finite,

@@ -48,6 +48,8 @@ export interface SystemInfo {
   homePath: string
   platform: 'darwin' | 'linux' | 'win32'
   nowEpochSecs: number
+  sandboxed?: boolean
+  grantedRoots?: readonly string[]
 }
 
 export interface UserSettings {
@@ -75,6 +77,8 @@ const SystemInfoWire = Schema.Struct({
     Schema.Literal('windows'),
   ]),
   now_epoch_secs: Schema.Natural,
+  sandboxed: Schema.optional(Schema.Boolean),
+  granted_roots: Schema.optional(Schema.Array(Schema.String)),
 })
 
 const BatchOutcomeWire = Schema.Struct({
@@ -180,6 +184,8 @@ async function fetchDesktopSystemInfo(
     homePath: wire.home_path,
     platform,
     nowEpochSecs: wire.now_epoch_secs,
+    sandboxed: wire.sandboxed ?? false,
+    grantedRoots: wire.granted_roots ?? [],
   }
 }
 

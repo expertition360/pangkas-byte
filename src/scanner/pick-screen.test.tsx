@@ -97,4 +97,37 @@ describe('PickScreen advanced thresholds', () => {
     expect(staleInput?.value).toBe('45')
     expect(staleInput?.getAttribute('aria-invalid')).toBeNull()
   })
+
+  it('shows sandbox folder-permission guidance instead of Full Disk Access copy in sandboxed builds', () => {
+    container = document.createElement('div')
+    document.body.append(container)
+    root = createRoot(container)
+
+    act(() =>
+      root?.render(
+        <PickScreen
+          isDesktop={true}
+          sandboxed={true}
+          homeNeedsGrant={true}
+          selected="home"
+          onSelect={() => undefined}
+          target="/Users/demo"
+          displayTarget="/Users/demo"
+          homePath="/Users/demo"
+          pickerPending={null}
+          onPickTarget={() => undefined}
+          onStart={() => undefined}
+          settings={{ ...DEFAULT_SETTINGS }}
+          settingsStatus="idle"
+          settingsError={null}
+          onApplyPreset={() => undefined}
+          onAdvancedChange={() => undefined}
+        />,
+      ),
+    )
+
+    expect(container.textContent).toContain('grant folder access on scan')
+    expect(container.textContent).toContain('grant read/write access')
+    expect(container.textContent).not.toContain('Full Disk Access')
+  })
 })
