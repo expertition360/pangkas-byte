@@ -488,7 +488,15 @@ fn manifest_dir(app: &AppHandle) -> Result<PathBuf, String> {
 
 fn production_rules(app: &AppHandle) -> Result<BackendRules, String> {
     let mut app_dirs = Vec::new();
+    if let Ok(config_dir) = app.path().app_config_dir() {
+        app_dirs.push(config_dir);
+    }
     if let Ok(data_dir) = app.path().app_data_dir() {
+        if let Some(legacy_data_dir) = crate::app_identity::legacy_sibling_dir(&data_dir) {
+            if crate::deletion::manifest::has_manifest_files(&legacy_data_dir) {
+                app_dirs.push(legacy_data_dir);
+            }
+        }
         app_dirs.push(data_dir);
     }
     if let Ok(cache_dir) = app.path().app_cache_dir() {

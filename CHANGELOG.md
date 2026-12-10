@@ -7,6 +7,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Changed
+
+- Changed the application bundle identifier from `dev.pangkasbyte.app` to
+  `com.expertition360.pangkasbyte`. On first launch after upgrading from
+  `v0.1.0`, Pangkas Byte automatically migrates existing settings and deletion
+  restore history, cleans up stale legacy scan stores, and preserves the Windows
+  NSIS installer publisher key (`pangkasbyte`) for in-place upgrades. On macOS,
+  Full Disk Access is keyed to the bundle identifier, so existing users must
+  re-enable Full Disk Access once after upgrading.
+
 ## [0.1.0] - 2026-12-01
 
 ### Added

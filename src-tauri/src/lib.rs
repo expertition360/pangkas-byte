@@ -1,5 +1,6 @@
 #![deny(unsafe_code)]
 
+pub(crate) mod app_identity;
 pub mod deletion;
 mod deletion_commands;
 pub mod scan;
@@ -78,6 +79,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(ScanRegistry::default())
         .setup(|app| {
+            app_identity::migrate_legacy_app_state(app.handle());
             let main_config = app
                 .config()
                 .app

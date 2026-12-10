@@ -132,8 +132,8 @@ pub(crate) fn active_policy_exclusions_with_extra(
 }
 
 /// Build policy exclusions for Pangkas Byte's own active scan store (and its
-/// `dev.pangkasbyte.app/scans` directory) so scanning `$HOME` or `/` never
-/// walks or inflates usage with the actively written SQLite database.
+/// `com.expertition360.pangkasbyte/scans` directory) so scanning `$HOME` or `/`
+/// never walks or inflates usage with the actively written SQLite database.
 pub(crate) fn store_self_exclusions(store_path: &Path) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     let canonical_store = if let Some(parent) = store_path.parent() {
@@ -166,7 +166,7 @@ pub(crate) fn store_self_exclusions(store_path: &Path) -> Vec<PathBuf> {
                 .parent()
                 .and_then(|grand| grand.file_name())
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.eq_ignore_ascii_case("dev.pangkasbyte.app"))
+                .is_some_and(|name| name.eq_ignore_ascii_case(crate::app_identity::APP_IDENTIFIER))
     };
     let scans_dir = canonical_store.parent().and_then(|parent| {
         if is_app_scans_dir(parent) {
@@ -4606,11 +4606,12 @@ mod tests {
 
     #[test]
     fn stored_scan_excludes_its_own_active_scans_directory() {
+        let app_id = crate::app_identity::APP_IDENTIFIER;
         let tree = TempTree::new("self-exclude");
         tree.file_with_size("Library/Caches/pip/wheel.whl", 1_500);
-        tree.file_with_size("Library/Caches/dev.pangkasbyte.app/scans/old.sqlite", 9_000);
+        tree.file_with_size(&format!("Library/Caches/{app_id}/scans/old.sqlite"), 9_000);
         let root_path = canonicalize_existing_path(&tree.0).expect("canonical root");
-        let store_path = root_path.join("Library/Caches/dev.pangkasbyte.app/scans/active.sqlite");
+        let store_path = root_path.join(format!("Library/Caches/{app_id}/scans/active.sqlite"));
         let mut opts = default_opts(root_path.clone());
         opts.home_path = root_path.to_string_lossy().into_owned();
 
@@ -4630,7 +4631,7 @@ mod tests {
         let self_rows: i64 = connection
             .query_row(
                 "SELECT COUNT(*) FROM entries WHERE path LIKE ?1",
-                ["%/dev.pangkasbyte.app/scans%".to_string()],
+                [format!("%/{app_id}/scans%")],
                 |row| row.get(0),
             )
             .expect("self store entry count");
@@ -4642,7 +4643,7 @@ mod tests {
         assert!(
             !stored_row(
                 &connection,
-                &root_path.join("Library/Caches/dev.pangkasbyte.app")
+                &root_path.join(format!("Library/Caches/{app_id}"))
             )
             .deletion_authorized
         );

@@ -13,6 +13,10 @@ cask "pangkas-byte" do
   app "Pangkas Byte.app"
 
   zap trash: [
+    "~/Library/Application Support/com.expertition360.pangkasbyte",
+    "~/Library/Caches/com.expertition360.pangkasbyte",
+    "~/Library/Preferences/com.expertition360.pangkasbyte.plist",
+    "~/Library/WebKit/com.expertition360.pangkasbyte",
     "~/Library/Application Support/dev.pangkasbyte.app",
     "~/Library/Caches/dev.pangkasbyte.app",
     "~/Library/Preferences/dev.pangkasbyte.app.plist",
