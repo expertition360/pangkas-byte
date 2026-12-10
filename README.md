@@ -411,9 +411,11 @@ bun run desktop:build
 ### Local Mac App Store Packaging (Maintainers Only)
 
 Standard source builds (`bun run desktop:dev` and `bun run desktop:build`) are
-unsigned, non-sandboxed, and require no Apple account. Maintainers with an Apple
-Developer account can build a signed, sandboxed Mac App Store `.pkg` locally
-using gitignored credentials:
+unsigned, non-sandboxed, and require no Apple account because signing identities,
+entitlements, and provisioning profiles are never placed in
+`src-tauri/tauri.conf.json`. Maintainers with an Apple Developer account can
+build a signed, sandboxed Mac App Store `.pkg` locally using the opt-in
+`app-store` Cargo feature and gitignored `*.local.*` config files:
 
 ```sh
 APPLE_TEAM_ID="YOURTEAMID" \
@@ -422,6 +424,11 @@ APPLE_INSTALLER_IDENTITY="3rd Party Mac Developer Installer: Your Name (YOURTEAM
 APPLE_PROVISIONING_PROFILE="/path/to/embedded.provisionprofile" \
   bun run desktop:build:appstore
 ```
+
+Pass `APPLE_BUNDLE_VERSION="<build-number>"` to override `CFBundleVersion` for
+App Store Connect re-uploads, or append `-- --dry-run` to generate and inspect
+the gitignored `src-tauri/Entitlements.local.plist` and
+`src-tauri/tauri.appstore.local.conf.json` files without compiling.
 
 ### Verification Suite
 

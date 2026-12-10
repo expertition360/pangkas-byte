@@ -10,6 +10,32 @@ preview. In desktop builds, Vite emits static TanStack Start SPA assets into
 `.output/public` which Tauri packages locally. Desktop routes never depend on a
 remote server or Node-only runtime imports.
 
+### Unsigned Source Builds vs. Signed Mac App Store Builds
+
+The default repository configuration (`src-tauri/tauri.conf.json` and default
+Cargo features) builds unsigned, non-sandboxed desktop bundles with no Apple
+Developer account or signing certificates required.
+
+Mac App Store packaging is strictly opt-in for local maintainer builds:
+
+- **Compile-time opt-in**: The `app-store` Cargo feature in
+  `src-tauri/Cargo.toml` enables `sysinfo/apple-app-store` so App Store Connect
+  binary checks do not encounter restricted process or IOKit symbols. Default
+  builds keep full owner-process inspection enabled.
+- **Local-only signing config**: `scripts/build-appstore-macos.ts`
+  (`bun run desktop:build:appstore`) renders
+  `src-tauri/Entitlements.appstore.template.plist` into gitignored
+  `*.local.plist` and `*.local.conf.json` files from local environment variables
+  and embeds a local `.provisionprofile`.
+- **Runtime sandbox detection**: On macOS, `src-tauri/src/app_identity.rs`
+  checks `APP_SANDBOX_CONTAINER_ID`. Outside an App Sandbox, the app runs the
+  direct desktop path (Full Disk Access guidance, `tauri-plugin-single-instance`,
+  live `OsOwnerProbe`, and standard `NSFileManager` bookmarks). Inside an App
+  Sandbox, it skips `tauri-plugin-single-instance`, persists security-scoped
+  bookmarks via `src-tauri/src/macos_sandbox.rs`, prompts for folder access
+  through the native file picker when a scan target is not yet granted, and uses
+  security-scoped Trash restore handling.
+
 ## Scan Engine and Storage
 
 - **Rust walker (`src-tauri/src/scan/`)**: Traverses targets in parallel,

@@ -49,6 +49,17 @@ cargo test --manifest-path src-tauri/Cargo.toml
 - **Desktop and web compatibility**: Keep desktop routes free of required server
   functions and Node-only imports; place platform capabilities behind explicit
   adapters.
+- **Unsigned open-source builds and Mac App Store isolation**: Keep
+  `src-tauri/tauri.conf.json` free of Apple Team IDs, signing identities,
+  entitlements, and provisioning profiles so contributors can run
+  `bun run desktop:dev` and `bun run desktop:build` without an Apple Developer
+  account. Put Mac App Store signing overrides only in gitignored local files
+  (`*.local.conf.json`, `*.local.plist`, `*.provisionprofile`). When you change
+  macOS platform, process-probe, or sandbox code, also run:
+  ```sh
+  cargo clippy --manifest-path src-tauri/Cargo.toml --features app-store --all-targets -- -D warnings
+  cargo test --manifest-path src-tauri/Cargo.toml --features app-store
+  ```
 
 ## Maintainer
 
