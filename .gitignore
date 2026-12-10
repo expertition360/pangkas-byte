@@ -18,3 +18,20 @@ tests/e2e/test-results/
 .env
 .env.*
 !.env.example
+
+# Local code-signing credentials, provisioning profiles, and distribution outputs
+*.p12
+*.p8
+*.pfx
+*.cer
+*.pem
+*.key
+*.certSigningRequest
+*.provisionprofile
+*.mobileprovision
+private_keys/
+*.local.conf.json
+*.local.plist
+*.pkg
+*.dmg
+*.ipa
