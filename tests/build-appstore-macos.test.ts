@@ -33,6 +33,7 @@ describe('Mac App Store packaging script helpers', () => {
     )
 
     expect(rendered).toContain('<key>com.apple.security.app-sandbox</key>')
+    expect(rendered).toContain('<key>com.apple.security.network.client</key>')
     expect(rendered).toContain(
       '<key>com.apple.security.files.user-selected.read-write</key>',
     )

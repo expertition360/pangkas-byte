@@ -4,6 +4,11 @@
 <dict>
   <key>com.apple.security.app-sandbox</key>
   <true/>
+  <!-- Required by macOS WKWebView inside App Sandbox so WebKit.Networking can
+       boot for local tauri://localhost and ipc://localhost requests. External
+       origins stay blocked by the strict CSP and on_navigation guard. -->
+  <key>com.apple.security.network.client</key>
+  <true/>
   <key>com.apple.security.files.user-selected.read-write</key>
   <true/>
   <key>com.apple.security.files.bookmarks.app-scope</key>
