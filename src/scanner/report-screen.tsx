@@ -25,7 +25,8 @@ export function ReportScreen(props: {
   const hasIssues =
     props.report.outcome !== 'confirmed' ||
     props.report.incomplete ||
-    props.report.failureCount > 0
+    props.report.failureCount > 0 ||
+    props.report.skippedCount > 0
   const StatusIcon = hasIssues ? WarningCircle : CheckCircle
 
   return (
@@ -103,9 +104,13 @@ export function ReportScreen(props: {
                 ? 'Items were moved to Trash, not erased. Empty Trash to reclaim the disk space.'
                 : 'No items were moved to Trash.'}
             </div>
-          ) : (
+          ) : props.report.moved > 0 ? (
             <div className="pb-permanent-row">
               Items were permanently deleted. This cannot be undone.
+            </div>
+          ) : (
+            <div className="pb-report-note">
+              No items were permanently deleted.
             </div>
           )}
 

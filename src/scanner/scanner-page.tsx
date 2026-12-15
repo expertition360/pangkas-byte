@@ -2335,13 +2335,20 @@ export function ScannerPage() {
         setPermanentConfirmed(false)
         closeReceipt()
         setPhase('report')
-        if (moved === 0 && failureCount === 0 && !incomplete) {
+        if (
+          moved === 0 &&
+          failureCount === 0 &&
+          skippedCount === 0 &&
+          !incomplete
+        ) {
           setRefreshMode('incremental')
           setRefreshState('ready')
         } else {
           void refreshResults(
             false,
-            moved > 0 && !incomplete && failureCount === 0,
+            !incomplete &&
+              failureCount === 0 &&
+              (moved > 0 || skippedCount > 0),
           )
         }
       } catch (error) {

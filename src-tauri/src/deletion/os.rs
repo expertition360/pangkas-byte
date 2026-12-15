@@ -535,6 +535,72 @@ fn normalize_process_name(name: &str) -> &str {
         .unwrap_or(name)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn bundle_name_from_path(path: &Path) -> Option<String> {
+    let file_name = path.file_name()?.to_str()?;
+    let trimmed = file_name
+        .strip_suffix(".app")
+        .or_else(|| file_name.strip_suffix(".APP"))
+        .unwrap_or(file_name);
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn match_owner_process_names(targets: &[String], observed: &[String]) -> HashSet<String> {
+    targets
+        .iter()
+        .filter(|target| {
+            let target_norm = normalize_process_name(target);
+            observed.iter().any(|candidate| {
+                candidate.eq_ignore_ascii_case(target)
+                    || normalize_process_name(candidate).eq_ignore_ascii_case(target_norm)
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// Inspect running GUI applications through AppKit's public, App Sandbox-safe
+/// `NSWorkspace.sharedWorkspace.runningApplications` API.
+#[cfg(target_os = "macos")]
+fn macos_running_application_names() -> Vec<String> {
+    use objc2_app_kit::NSWorkspace;
+
+    let current_pid = i32::try_from(std::process::id()).unwrap_or(-1);
+    let workspace = NSWorkspace::sharedWorkspace();
+    let apps = workspace.runningApplications();
+    let mut names = Vec::new();
+    for app in apps.iter() {
+        if app.isTerminated() || app.processIdentifier() == current_pid {
+            continue;
+        }
+        if let Some(localized) = app.localizedName() {
+            let value = localized.to_string();
+            if !value.is_empty() {
+                names.push(value);
+            }
+        }
+        if let Some(exe_path) = app.executableURL().and_then(|url| url.path()) {
+            let exe_str = exe_path.to_string();
+            if let Some(file_name) = Path::new(&exe_str)
+                .file_name()
+                .and_then(|name| name.to_str())
+            {
+                if !file_name.is_empty() {
+                    names.push(file_name.to_owned());
+                }
+            }
+        }
+        if let Some(bundle_path) = app.bundleURL().and_then(|url| url.path()) {
+            let bundle_str = bundle_path.to_string();
+            if let Some(bundle_name) = bundle_name_from_path(Path::new(&bundle_str)) {
+                names.push(bundle_name);
+            }
+        }
+    }
+    names
+}
+
 fn path_present(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
@@ -543,10 +609,16 @@ pub struct OsOwnerProbe;
 
 impl OwnerProbe for OsOwnerProbe {
     fn running(&self, process_names: &[String]) -> Result<HashSet<String>, String> {
-        if process_names.is_empty()
-            || cfg!(feature = "app-store")
-            || crate::app_identity::is_macos_sandboxed()
-        {
+        if process_names.is_empty() {
+            return Ok(HashSet::new());
+        }
+        #[cfg(target_os = "macos")]
+        if cfg!(feature = "app-store") || crate::app_identity::is_macos_sandboxed() {
+            let observed = macos_running_application_names();
+            return Ok(match_owner_process_names(process_names, &observed));
+        }
+        #[cfg(not(target_os = "macos"))]
+        if cfg!(feature = "app-store") {
             return Ok(HashSet::new());
         }
         let mut system = System::new()
@@ -1631,5 +1703,44 @@ mod unix_permanent_tests {
             .expect_err("swapped directory must fail before mutation");
         assert!(!err.indeterminate);
         assert!(target.join("important.txt").exists());
+    }
+}
+
+#[cfg(test)]
+mod owner_probe_tests {
+    use super::*;
+
+    #[test]
+    fn match_owner_process_names_matches_localized_executable_and_bundle_names() {
+        let targets = vec![
+            "Google Chrome".to_owned(),
+            "Xcode".to_owned(),
+            "Firefox".to_owned(),
+            "chrome.exe".to_owned(),
+        ];
+        let observed = vec![
+            bundle_name_from_path(Path::new("/Applications/Google Chrome.app"))
+                .expect("bundle stem"),
+            "xcode".to_owned(),
+            "Finder".to_owned(),
+        ];
+
+        let matched = match_owner_process_names(&targets, &observed);
+        assert!(matched.contains("Google Chrome"));
+        assert!(matched.contains("Xcode"));
+        assert!(!matched.contains("Firefox"));
+        assert!(!matched.contains("chrome.exe"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_running_applications_queries_safely_from_background_thread() {
+        let names = std::thread::spawn(macos_running_application_names)
+            .join()
+            .expect("background thread join");
+        assert!(
+            names.iter().all(|name| !name.is_empty()),
+            "observed application names must be non-empty"
+        );
     }
 }

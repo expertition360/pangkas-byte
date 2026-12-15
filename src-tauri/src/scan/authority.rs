@@ -84,6 +84,34 @@ enum AuthorizationSource {
     Store(PathBuf),
 }
 
+/// Outcome classification when re-walking a selected item against the scan snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TreeValidationError {
+    /// Live filesystem state changed since the scan (object metadata, kind, or
+    /// directory contents drifted). Callers may skip this item cleanly without
+    /// aborting unchanged siblings in the same batch.
+    Drift(String),
+    /// Authorization, scan-coverage, mount-boundary, or scan-store integrity
+    /// failure that must fail closed for the entire batch.
+    Fatal(String),
+}
+
+impl TreeValidationError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Drift(message) | Self::Fatal(message) => message,
+        }
+    }
+}
+
+impl std::fmt::Display for TreeValidationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Drift(message) | Self::Fatal(message) => formatter.write_str(message),
+        }
+    }
+}
+
 /// Latest-only capability set. It never crosses IPC.
 #[derive(Debug, Clone)]
 pub struct ScanAuthorization {
@@ -173,12 +201,15 @@ impl ScanAuthorization {
         }
     }
 
-    fn validate_memory_item_tree(&self, selected: &AuthorizedItem) -> Result<(), String> {
+    fn validate_memory_item_tree(
+        &self,
+        selected: &AuthorizedItem,
+    ) -> Result<(), TreeValidationError> {
         if selected.kind == ItemKind::Dir && !selected.directory_complete {
-            return Err(format!(
+            return Err(TreeValidationError::Fatal(format!(
                 "directory has incomplete scan coverage: {:?}",
                 selected.path
-            ));
+            )));
         }
 
         let items = match &self.source {
@@ -193,18 +224,21 @@ impl ScanAuthorization {
         let mut stack = vec![selected.path.clone()];
         let root_device = selected.identity.device_id();
         while let Some(path) = stack.pop() {
-            let scanned = self
-                .item(&path)
-                .ok_or_else(|| format!("new item appeared after scan: {path:?}"))?;
-            let current = read_metadata_identity(&path)
-                .map_err(|error| format!("cannot revalidate {path:?}: {error}"))?;
-            if current != scanned.identity {
-                return Err(format!("item identity changed since scan: {path:?}"));
-            }
+            let scanned = self.item(&path).ok_or_else(|| {
+                TreeValidationError::Drift(format!("new item appeared after scan: {path:?}"))
+            })?;
+            let current = read_metadata_identity(&path).map_err(|error| {
+                TreeValidationError::Drift(format!("cannot revalidate {path:?}: {error}"))
+            })?;
             if root_device.is_some() && current.device_id() != root_device {
-                return Err(format!(
+                return Err(TreeValidationError::Fatal(format!(
                     "cannot delete across a filesystem mount boundary: {path:?}"
-                ));
+                )));
+            }
+            if current != scanned.identity {
+                return Err(TreeValidationError::Drift(format!(
+                    "item identity changed since scan: {path:?}"
+                )));
             }
             let current_kind = if current.kind == MetadataKind::Dir {
                 ItemKind::Dir
@@ -212,18 +246,27 @@ impl ScanAuthorization {
                 ItemKind::File
             };
             if current_kind != scanned.kind {
-                return Err(format!("item kind changed since scan: {path:?}"));
+                return Err(TreeValidationError::Drift(format!(
+                    "item kind changed since scan: {path:?}"
+                )));
             }
             if !visited.insert(path.clone()) {
-                return Err(format!("directory traversal repeated an item: {path:?}"));
+                return Err(TreeValidationError::Fatal(format!(
+                    "directory traversal repeated an item: {path:?}"
+                )));
             }
 
             if scanned.kind == ItemKind::Dir {
-                let entries = fs::read_dir(&path)
-                    .map_err(|error| format!("cannot revalidate directory {path:?}: {error}"))?;
+                let entries = fs::read_dir(&path).map_err(|error| {
+                    TreeValidationError::Drift(format!(
+                        "cannot revalidate directory {path:?}: {error}"
+                    ))
+                })?;
                 for entry in entries {
                     let entry = entry.map_err(|error| {
-                        format!("cannot revalidate a child of {path:?}: {error}")
+                        TreeValidationError::Drift(format!(
+                            "cannot revalidate a child of {path:?}: {error}"
+                        ))
                     })?;
                     stack.push(entry.path());
                 }
@@ -231,10 +274,10 @@ impl ScanAuthorization {
         }
 
         if visited.len() != expected_count {
-            return Err(format!(
+            return Err(TreeValidationError::Drift(format!(
                 "directory contents changed since scan: expected {expected_count} objects, found {}",
                 visited.len()
-            ));
+            )));
         }
         Ok(())
     }
@@ -315,6 +358,17 @@ impl AuthorizationSession<'_> {
     /// Re-walk a selected directory without following symlinks and prove that
     /// its complete current object set still matches the scan snapshot.
     pub fn validate_item_tree(&self, selected: &AuthorizedItem) -> Result<(), String> {
+        self.validate_item_tree_classified(selected)
+            .map_err(TreeValidationError::into_message)
+    }
+
+    /// Re-walk a selected item and distinguish live filesystem drift (safe to
+    /// skip per item) from fatal coverage, authorization, or mount-boundary
+    /// errors (which must fail closed for the whole batch).
+    pub fn validate_item_tree_classified(
+        &self,
+        selected: &AuthorizedItem,
+    ) -> Result<(), TreeValidationError> {
         match &self.backend {
             SessionBackend::Store {
                 connection,
@@ -649,7 +703,7 @@ fn validate_store_item_tree(
     connection: &Connection,
     platform: &str,
     selected: &AuthorizedItem,
-) -> Result<(), String> {
+) -> Result<(), TreeValidationError> {
     validate_store_item_tree_inner(connection, platform, selected).map(|_| ())
 }
 
@@ -659,7 +713,8 @@ fn validate_store_item_tree_receipt(
     platform: &str,
     selected: &AuthorizedItem,
 ) -> Result<TreeValidationReceipt, String> {
-    let stats = validate_store_item_tree_inner(connection, platform, selected)?;
+    let stats = validate_store_item_tree_inner(connection, platform, selected)
+        .map_err(TreeValidationError::into_message)?;
     Ok(TreeValidationReceipt {
         expected_count: stats.expected_count,
         visited_count: stats.visited_count,
@@ -671,36 +726,37 @@ fn validate_store_item_tree_inner(
     connection: &Connection,
     platform: &str,
     selected: &AuthorizedItem,
-) -> Result<TreeValidationStats, String> {
+) -> Result<TreeValidationStats, TreeValidationError> {
     if selected.kind == ItemKind::Dir && !selected.directory_complete {
-        return Err(format!(
+        return Err(TreeValidationError::Fatal(format!(
             "directory has incomplete scan coverage: {:?}",
             selected.path
-        ));
+        )));
     }
 
-    let (stored, root_dir_id) = load_store_item_with_dir_id(connection, &selected.path, platform)?
+    let (stored, root_dir_id) = load_store_item_with_dir_id(connection, &selected.path, platform)
+        .map_err(TreeValidationError::Fatal)?
         .ok_or_else(|| {
-            format!(
+            TreeValidationError::Fatal(format!(
                 "path is not authorized by the scan store: {:?}",
                 selected.path
-            )
+            ))
         })?;
     if stored.kind != selected.kind || stored.identity != selected.identity {
-        return Err(format!(
+        return Err(TreeValidationError::Fatal(format!(
             "scan authority record changed: {:?}",
             selected.path
-        ));
+        )));
     }
 
     let expected_count = if selected.kind == ItemKind::Dir {
         let dir_id = root_dir_id.ok_or_else(|| {
-            format!(
+            TreeValidationError::Fatal(format!(
                 "authorized directory is missing its directory id: {:?}",
                 selected.path
-            )
+            ))
         })?;
-        store_descendant_count(connection, dir_id)?
+        store_descendant_count(connection, dir_id).map_err(TreeValidationError::Fatal)?
     } else {
         1
     };
@@ -738,8 +794,11 @@ fn validate_store_item_tree_inner(
             let frame = stack.last().expect("validation frame exists");
             (frame.dir_id, frame.path.clone(), frame.path_text.clone())
         };
-        let entry =
-            next.map_err(|error| format!("cannot revalidate a child of {parent_path:?}: {error}"))?;
+        let entry = next.map_err(|error| {
+            TreeValidationError::Drift(format!(
+                "cannot revalidate a child of {parent_path:?}: {error}"
+            ))
+        })?;
         let path = entry.path();
         let child_name = entry.file_name();
         let child_path_text = path.to_string_lossy();
@@ -750,8 +809,11 @@ fn validate_store_item_tree_inner(
             child_path_text.as_ref(),
             &child_name.to_string_lossy(),
             platform,
-        )?
-        .ok_or_else(|| format!("new item appeared after scan: {path:?}"))?;
+        )
+        .map_err(TreeValidationError::Fatal)?
+        .ok_or_else(|| {
+            TreeValidationError::Drift(format!("new item appeared after scan: {path:?}"))
+        })?;
         if let Some((dir_id, entries)) = validate_loaded_store_item(
             &path,
             &scanned,
@@ -770,9 +832,9 @@ fn validate_store_item_tree_inner(
     }
 
     if visited_count != expected_count {
-        return Err(format!(
+        return Err(TreeValidationError::Drift(format!(
             "directory contents changed since scan: expected {expected_count} objects, found {visited_count}"
-        ));
+        )));
     }
     Ok(TreeValidationStats {
         expected_count,
@@ -787,16 +849,19 @@ fn validate_loaded_store_item(
     dir_id: Option<i64>,
     root_device: Option<u64>,
     visited_count: &mut u64,
-) -> Result<Option<(i64, fs::ReadDir)>, String> {
-    let current = read_metadata_identity(path)
-        .map_err(|error| format!("cannot revalidate {path:?}: {error}"))?;
-    if current != scanned.identity {
-        return Err(format!("item identity changed since scan: {path:?}"));
-    }
+) -> Result<Option<(i64, fs::ReadDir)>, TreeValidationError> {
+    let current = read_metadata_identity(path).map_err(|error| {
+        TreeValidationError::Drift(format!("cannot revalidate {path:?}: {error}"))
+    })?;
     if root_device.is_some() && current.device_id() != root_device {
-        return Err(format!(
+        return Err(TreeValidationError::Fatal(format!(
             "cannot delete across a filesystem mount boundary: {path:?}"
-        ));
+        )));
+    }
+    if current != scanned.identity {
+        return Err(TreeValidationError::Drift(format!(
+            "item identity changed since scan: {path:?}"
+        )));
     }
     let current_kind = if current.kind == MetadataKind::Dir {
         ItemKind::Dir
@@ -804,17 +869,23 @@ fn validate_loaded_store_item(
         ItemKind::File
     };
     if current_kind != scanned.kind {
-        return Err(format!("item kind changed since scan: {path:?}"));
+        return Err(TreeValidationError::Drift(format!(
+            "item kind changed since scan: {path:?}"
+        )));
     }
-    *visited_count = visited_count
-        .checked_add(1)
-        .ok_or_else(|| "directory validation count overflow".to_owned())?;
+    *visited_count = visited_count.checked_add(1).ok_or_else(|| {
+        TreeValidationError::Fatal("directory validation count overflow".to_owned())
+    })?;
 
     if scanned.kind == ItemKind::Dir {
-        let dir_id = dir_id
-            .ok_or_else(|| format!("authorized directory is missing its directory id: {path:?}"))?;
-        let entries = fs::read_dir(path)
-            .map_err(|error| format!("cannot revalidate directory {path:?}: {error}"))?;
+        let dir_id = dir_id.ok_or_else(|| {
+            TreeValidationError::Fatal(format!(
+                "authorized directory is missing its directory id: {path:?}"
+            ))
+        })?;
+        let entries = fs::read_dir(path).map_err(|error| {
+            TreeValidationError::Drift(format!("cannot revalidate directory {path:?}: {error}"))
+        })?;
         Ok(Some((dir_id, entries)))
     } else {
         Ok(None)
@@ -1089,6 +1160,18 @@ mod tests {
 
         std::fs::write(target_path.join("cache/item.bin"), [2_u8; 64]).expect("changed item");
         assert!(disk.validate_item_tree(&disk_item).is_err());
+        let session = disk.open_session().expect("session");
+        assert!(matches!(
+            session.validate_item_tree_classified(&disk_item),
+            Err(TreeValidationError::Drift(message)) if message.contains("item identity changed since scan")
+        ));
+
+        let mut incomplete = disk_item;
+        incomplete.directory_complete = false;
+        assert!(matches!(
+            session.validate_item_tree_classified(&incomplete),
+            Err(TreeValidationError::Fatal(message)) if message.contains("incomplete scan coverage")
+        ));
     }
 
     #[test]

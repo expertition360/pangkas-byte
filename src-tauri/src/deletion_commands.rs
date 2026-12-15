@@ -519,20 +519,28 @@ impl ChangedPathTracker {
     }
 
     fn observe_batch(&mut self, batch: &BatchReport) {
-        if batch.failure_count > 0 || batch.succeeded_count != batch.succeeded.len() {
+        if batch.failure_count > 0
+            || batch.succeeded_count != batch.succeeded.len()
+            || batch.skipped_count != batch.skipped.len()
+        {
             self.overflowed = true;
             return;
         }
         if self.overflowed {
             return;
         }
-        for item in &batch.succeeded {
+        for path in batch
+            .succeeded
+            .iter()
+            .map(|item| &item.path)
+            .chain(batch.skipped.iter().map(|item| &item.path))
+        {
             if self.paths.len() >= crate::scan::refresh::MAX_INCREMENTAL_REFRESH_PATHS {
                 self.overflowed = true;
                 self.paths.clear();
                 return;
             }
-            self.paths.push(item.path.clone());
+            self.paths.push(path.clone());
         }
     }
 
@@ -587,7 +595,7 @@ pub async fn execute_deletion_batch(
             &rules,
         );
         if let Ok(report) = &result {
-            if report.succeeded_count > 0 || report.failure_count > 0 {
+            if report.succeeded_count > 0 || report.failure_count > 0 || report.skipped_count > 0 {
                 registry.invalidate_authority();
                 let mut tracker = ChangedPathTracker::new();
                 tracker.observe_batch(report);
@@ -742,7 +750,11 @@ pub async fn execute_selection_cleanup(
                 return Err(error);
             }
         }
-        if report.succeeded > 0 || report.failure_count > 0 || report.incomplete {
+        if report.succeeded > 0
+            || report.failure_count > 0
+            || report.skipped_count > 0
+            || report.incomplete
+        {
             registry.invalidate_authority();
             tracker.publish(&registry, report.incomplete);
         }
@@ -827,7 +839,11 @@ pub async fn retry_selection_cleanup(
             batch
         })
         .map_err(|error| format!("retry unavailable: {error}"))?;
-        if report.succeeded > 0 || report.failure_count > 0 || report.incomplete {
+        if report.succeeded > 0
+            || report.failure_count > 0
+            || report.skipped_count > 0
+            || report.incomplete
+        {
             registry.invalidate_authority();
             tracker.publish(&registry, report.incomplete);
         }
@@ -1326,5 +1342,34 @@ mod tests {
         reconcile_retry_report(&mut report, &[record], "grp").expect("reconcile");
         assert_eq!(report.failures.len(), 1);
         assert_eq!(report.failures[0].reason, "permission denied by OS");
+    }
+
+    #[test]
+    fn changed_path_tracker_includes_skipped_paths_for_incremental_refresh() {
+        let mut batch = BatchReport::new(DeletionMode::Permanent, 2, None);
+        batch
+            .record_success(crate::deletion::SucceededItem {
+                path: "/tmp/bun-cache".into(),
+                logical_bytes: 128,
+            })
+            .expect("success");
+        batch
+            .record_skipped(ItemFailure {
+                path: "/tmp/chrome-cache".into(),
+                reason: "item identity changed since scan".to_owned(),
+            })
+            .expect("skipped");
+
+        let mut tracker = ChangedPathTracker::new();
+        tracker.observe_batch(&batch);
+
+        assert!(!tracker.overflowed);
+        assert_eq!(
+            tracker.paths,
+            vec![
+                PathBuf::from("/tmp/bun-cache"),
+                PathBuf::from("/tmp/chrome-cache"),
+            ]
+        );
     }
 }

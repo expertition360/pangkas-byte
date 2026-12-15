@@ -8,6 +8,7 @@ use crate::deletion::manifest::{ItemState, Journal, JournalItem, JournalMode, Re
 use crate::deletion::ports::{FileDeleter, OwnerProbe, RestoreRecovery, TrashPort, TrashRecovery};
 use crate::scan::authority::{
     canonicalize_existing_path, AuthorizationSession, AuthorizedItem, ItemKind, ScanAuthorization,
+    TreeValidationError,
 };
 use crate::scan::classifier::{
     contains_cloud_run, embedded_rule_pack, path_segments_lower, RuntimeClassifierConfig,
@@ -900,7 +901,12 @@ fn preflight_batch<P: OwnerProbe>(
         if item.kind != authorized.kind {
             return Err(format!("item kind changed since scan: {:?}", item.path));
         }
-        session.validate_item_tree(&authorized)?;
+        if authorized.kind == ItemKind::Dir && !authorized.directory_complete {
+            return Err(format!(
+                "directory has incomplete scan coverage: {:?}",
+                authorized.path
+            ));
+        }
 
         if rules.is_protected(&item.path) {
             return Err(format!(
@@ -937,6 +943,14 @@ fn preflight_batch<P: OwnerProbe>(
             .find(|owner| running_owners.contains(*owner))
         {
             item.skip_reason = Some(format!("owning application is running: {owner}"));
+            continue;
+        }
+        match session.validate_item_tree_classified(&item.authorized) {
+            Ok(()) => {}
+            Err(TreeValidationError::Drift(reason)) => {
+                item.skip_reason = Some(reason);
+            }
+            Err(TreeValidationError::Fatal(reason)) => return Err(reason),
         }
     }
 
@@ -1648,7 +1662,7 @@ mod tests {
     }
 
     #[test]
-    fn replaced_object_and_kind_mismatch_fail_before_mutation() {
+    fn replaced_object_skips_and_kind_mismatch_fails_before_mutation() {
         let temp = tempdir().expect("tempdir");
         let path = temp.path().join("item");
         fs::write(&path, b"old").expect("old");
@@ -1667,8 +1681,12 @@ mod tests {
             &manifest,
             &rules,
         )
-        .expect_err("replacement");
-        assert!(replaced.contains("identity changed"));
+        .expect("replacement becomes a structured per-item skip");
+        assert!(replaced.succeeded.is_empty());
+        assert_eq!(replaced.skipped.len(), 1);
+        assert!(replaced.skipped[0].reason.contains("identity changed"));
+        assert!(replaced.manifest_id.is_none());
+        assert_eq!(deleter.preparations, 0);
 
         let mismatch = execute_batch(
             request("scan", &path, DeletionMode::Trash, ItemKind::Dir),
@@ -1728,7 +1746,7 @@ mod tests {
     }
 
     #[test]
-    fn changed_directory_descendant_invalidates_recursive_authority() {
+    fn changed_directory_descendant_skips_directory_without_mutation() {
         let temp = tempdir().expect("tempdir");
         let directory = temp.path().join("cache");
         let child = directory.join("nested.bin");
@@ -1739,7 +1757,7 @@ mod tests {
         let manifest = Manifest::open(temp.path()).expect("manifest");
         let mut deleter = FakeDeleter::default();
 
-        let error = execute_batch(
+        let report = execute_batch(
             request("scan", &directory, DeletionMode::Trash, ItemKind::Dir),
             &authority,
             &mut deleter,
@@ -1747,11 +1765,177 @@ mod tests {
             &manifest,
             &BackendRules::load(temp.path().to_path_buf()).expect("rules"),
         )
-        .expect_err("descendant changed");
+        .expect("descendant drift becomes a structured per-item skip");
 
-        assert!(error.contains("identity changed"));
+        assert!(report.succeeded.is_empty());
+        assert_eq!(report.skipped.len(), 1);
+        assert!(report.skipped[0].reason.contains("identity changed"));
+        assert!(report.manifest_id.is_none());
         assert_eq!(deleter.preparations, 0);
         assert!(deleter.mutations.is_empty());
+    }
+
+    #[test]
+    fn changed_directory_does_not_block_unchanged_siblings_in_same_batch() {
+        let home = tempdir().expect("home");
+        let manifest_dir = tempdir().expect("manifest dir");
+        let changed_dir = home.path().join(".cache/uv");
+        let changed_child = changed_dir.join("index.rkyv");
+        let unchanged_dir = home.path().join(".bun/install/cache");
+        let unchanged_child = unchanged_dir.join("pkg.tgz");
+        fs::create_dir_all(&changed_dir).expect("changed dir");
+        fs::create_dir_all(&unchanged_dir).expect("unchanged dir");
+        fs::write(&changed_child, b"before").expect("changed child");
+        fs::write(&unchanged_child, b"stable").expect("unchanged child");
+
+        let authority = ScanAuthorization::from_items(
+            "scan",
+            vec![
+                AuthorizedItem {
+                    path: changed_dir.clone(),
+                    kind: ItemKind::Dir,
+                    logical_bytes: 6,
+                    identity: read_metadata_identity(&changed_dir).expect("changed dir id"),
+                    directory_complete: true,
+                    permanent_safe: true,
+                },
+                AuthorizedItem {
+                    path: changed_child.clone(),
+                    kind: ItemKind::File,
+                    logical_bytes: 6,
+                    identity: read_metadata_identity(&changed_child).expect("changed child id"),
+                    directory_complete: true,
+                    permanent_safe: true,
+                },
+                AuthorizedItem {
+                    path: unchanged_dir.clone(),
+                    kind: ItemKind::Dir,
+                    logical_bytes: 6,
+                    identity: read_metadata_identity(&unchanged_dir).expect("unchanged dir id"),
+                    directory_complete: true,
+                    permanent_safe: true,
+                },
+                AuthorizedItem {
+                    path: unchanged_child.clone(),
+                    kind: ItemKind::File,
+                    logical_bytes: 6,
+                    identity: read_metadata_identity(&unchanged_child).expect("unchanged child id"),
+                    directory_complete: true,
+                    permanent_safe: true,
+                },
+            ],
+        );
+        fs::write(&changed_child, b"mutated after scan").expect("mutate child");
+        let manifest = Manifest::open(manifest_dir.path()).expect("manifest");
+        let mut deleter = FakeDeleter::default();
+
+        let report = execute_batch(
+            BatchRequest {
+                scan_id: "scan".to_owned(),
+                mode: DeletionMode::Permanent,
+                items: vec![
+                    BatchItem {
+                        path: changed_dir.clone(),
+                        kind: ItemKind::Dir,
+                    },
+                    BatchItem {
+                        path: unchanged_dir.clone(),
+                        kind: ItemKind::Dir,
+                    },
+                ],
+            },
+            &authority,
+            &mut deleter,
+            &FakeProbe(false),
+            &manifest,
+            &BackendRules::load(home.path().to_path_buf()).expect("rules"),
+        )
+        .expect("mixed drift batch should clean unchanged siblings");
+
+        assert_eq!(report.succeeded_count, 1);
+        assert_eq!(report.succeeded[0].path, unchanged_dir);
+        assert_eq!(report.skipped_count, 1);
+        assert_eq!(report.skipped[0].path, changed_dir);
+        assert!(report.skipped[0].reason.contains("identity changed"));
+        assert_eq!(report.failure_count, 0);
+        assert_eq!(deleter.mutations, vec![unchanged_dir]);
+    }
+
+    #[test]
+    fn running_owner_skip_runs_before_tree_revalidation_when_owned_cache_mutated() {
+        let home = tempdir().expect("home");
+        let manifest_dir = tempdir().expect("manifest dir");
+        let chrome_dir = home.path().join("Library/Caches/Google/Chrome");
+        let cache_file = chrome_dir.join("Profile 1/Cache/Cache_Data/data_0");
+        let bun_dir = home.path().join(".bun/install/cache");
+        let bun_file = bun_dir.join("pkg.tgz");
+        fs::create_dir_all(cache_file.parent().expect("cache parent")).expect("chrome dir");
+        fs::create_dir_all(&bun_dir).expect("bun dir");
+        fs::write(&cache_file, b"v1").expect("chrome cache");
+        fs::write(&bun_file, b"pkg").expect("bun cache");
+
+        let mut items = Vec::new();
+        for dir in [
+            chrome_dir.clone(),
+            chrome_dir.join("Profile 1"),
+            chrome_dir.join("Profile 1/Cache"),
+            chrome_dir.join("Profile 1/Cache/Cache_Data"),
+            bun_dir.clone(),
+        ] {
+            items.push(AuthorizedItem {
+                identity: read_metadata_identity(&dir).expect("dir id"),
+                path: dir,
+                kind: ItemKind::Dir,
+                logical_bytes: 3,
+                directory_complete: true,
+                permanent_safe: true,
+            });
+        }
+        for file in [cache_file.clone(), bun_file.clone()] {
+            items.push(AuthorizedItem {
+                identity: read_metadata_identity(&file).expect("file id"),
+                path: file,
+                kind: ItemKind::File,
+                logical_bytes: 3,
+                directory_complete: true,
+                permanent_safe: true,
+            });
+        }
+        let authority = ScanAuthorization::from_items("scan", items);
+        // Simulate Chrome actively writing to its cache after scan.
+        fs::write(&cache_file, b"v2 written by live chrome").expect("live chrome write");
+        let manifest = Manifest::open(manifest_dir.path()).expect("manifest");
+        let mut deleter = FakeDeleter::default();
+
+        let report = execute_batch(
+            BatchRequest {
+                scan_id: "scan".to_owned(),
+                mode: DeletionMode::Permanent,
+                items: vec![
+                    BatchItem {
+                        path: chrome_dir.clone(),
+                        kind: ItemKind::Dir,
+                    },
+                    BatchItem {
+                        path: bun_dir.clone(),
+                        kind: ItemKind::Dir,
+                    },
+                ],
+            },
+            &authority,
+            &mut deleter,
+            &FakeProbe(true),
+            &manifest,
+            &BackendRules::load(home.path().to_path_buf()).expect("rules"),
+        )
+        .expect("running owner skips before drift check");
+
+        assert_eq!(report.succeeded_count, 1);
+        assert_eq!(report.succeeded[0].path, bun_dir);
+        assert_eq!(report.skipped_count, 1);
+        assert_eq!(report.skipped[0].path, chrome_dir);
+        assert!(report.skipped[0].reason.contains("owning application"));
+        assert_eq!(deleter.mutations, vec![bun_dir]);
     }
 
     #[test]

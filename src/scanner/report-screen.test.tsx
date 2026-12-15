@@ -178,4 +178,54 @@ describe('ReportScreen', () => {
     act(() => retry?.click())
     expect(onRetryFailed).toHaveBeenCalledTimes(1)
   })
+
+  it('reports zero permanent deletions honestly instead of claiming items were erased', () => {
+    const view = renderReport({
+      report: {
+        mode: 'permanent',
+        moved: 0,
+        bytes: 0,
+        attempted: 9,
+        processed: 9,
+        skippedCount: 9,
+        skipped: [
+          {
+            path: '/Users/demo/Library/Caches/Google/Chrome',
+            reason: 'owning application is running: Google Chrome',
+          },
+        ],
+      },
+      refreshState: 'ready',
+      refreshMode: 'incremental',
+    })
+
+    expect(view.textContent).toContain('0 of 9 items permanently deleted')
+    expect(view.textContent).toContain('No items were permanently deleted.')
+    expect(view.textContent).not.toContain(
+      'Items were permanently deleted. This cannot be undone.',
+    )
+    expect(view.textContent).toContain('9 items skipped.')
+    expect(view.querySelector('.pb-report-icon--warning')).not.toBeNull()
+  })
+
+  it('shows the permanent-deletion warning when at least one item was permanently deleted', () => {
+    const view = renderReport({
+      report: {
+        mode: 'permanent',
+        moved: 5,
+        bytes: 5_000,
+        attempted: 9,
+        processed: 9,
+        skippedCount: 4,
+      },
+      refreshState: 'ready',
+      refreshMode: 'incremental',
+    })
+
+    expect(view.textContent).toContain('5 of 9 items permanently deleted')
+    expect(view.textContent).toContain(
+      'Items were permanently deleted. This cannot be undone.',
+    )
+    expect(view.querySelector('.pb-report-icon--warning')).not.toBeNull()
+  })
 })

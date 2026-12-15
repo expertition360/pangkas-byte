@@ -20,8 +20,10 @@ Mac App Store packaging is strictly opt-in for local maintainer builds:
 
 - **Compile-time opt-in**: The `app-store` Cargo feature in
   `src-tauri/Cargo.toml` enables `sysinfo/apple-app-store` so App Store Connect
-  binary checks do not encounter restricted process or IOKit symbols. Default
-  builds keep full owner-process inspection enabled.
+  binary checks do not encounter restricted process or IOKit symbols. In
+  `app-store` and macOS App Sandbox builds, `OsOwnerProbe` queries running GUI
+  applications through AppKit's `NSWorkspace.sharedWorkspace.runningApplications`
+  API. Default builds keep full `sysinfo` owner-process inspection enabled.
 - **Local-only signing config**: `scripts/build-appstore-macos.ts`
   (`bun run desktop:build:appstore`) renders
   `src-tauri/Entitlements.appstore.template.plist` into gitignored
@@ -30,11 +32,12 @@ Mac App Store packaging is strictly opt-in for local maintainer builds:
 - **Runtime sandbox detection**: On macOS, `src-tauri/src/app_identity.rs`
   checks `APP_SANDBOX_CONTAINER_ID`. Outside an App Sandbox, the app runs the
   direct desktop path (Full Disk Access guidance, `tauri-plugin-single-instance`,
-  live `OsOwnerProbe`, and standard `NSFileManager` bookmarks). Inside an App
-  Sandbox, it skips `tauri-plugin-single-instance`, persists security-scoped
-  bookmarks via `src-tauri/src/macos_sandbox.rs`, prompts for folder access
-  through the native file picker when a scan target is not yet granted, and uses
-  security-scoped Trash restore handling.
+  `sysinfo`-backed `OsOwnerProbe`, and standard `NSFileManager` bookmarks).
+  Inside an App Sandbox, it skips `tauri-plugin-single-instance`, uses
+  `NSWorkspace` in `OsOwnerProbe` to detect running GUI owner apps, persists
+  security-scoped bookmarks via `src-tauri/src/macos_sandbox.rs`, prompts for
+  folder access through the native file picker when a scan target is not yet
+  granted, and uses security-scoped Trash restore handling.
 
 ## Scan Engine and Storage
 
